@@ -10,27 +10,54 @@ on:
   workflow_dispatch:
     inputs:
       runtime_hours:
-        description: "Continuous bot runtime hours (max 5.5 hours per run)"
+        description: "Continuous bot runtime hours (max 5.28 hours per run)"
         required: false
         default: "5"
+      chain:
+        description: "Internal: set by the previous run when it hands over (queues instead of cancelling)"
+        required: false
+        default: "false"
   schedule:
-    # Fire every hour. Each run lasts ~5h17m; with the queueing concurrency group
-    # below, the next pending run starts immediately after the current one ends,
-    # so the bot stays online 24/7 even when GitHub delays scheduled triggers.
-    - cron: "0 * * * *"
+    # Watchdog only. Each bot run starts the next one itself (see the last step), so the
+    # bot no longer depends on GitHub's throttled cron to stay online. Every 30 minutes,
+    # off the busy top of the hour, the watchdog restarts the chain if it ever broke
+    # (crash, timeout, cancelled run).
+    - cron: "23,53 * * * *"
 
 permissions:
+  actions: write
   contents: write
   models: read
 
 concurrency:
-  # Queue hourly schedule runs so the bot stays online 24/7,
-  # but let code pushes / manual dispatches take over immediately.
-  group: kook-bot-runner
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  # One bot at a time. The watchdog has its own group so it never queues behind the bot.
+  # Pushes and manual runs take over immediately; a hand-over from the previous run
+  # waits in the queue until that run has finished.
+  group: ${{ github.event_name == 'schedule' && 'kook-bot-watchdog' || 'kook-bot-runner' }}
+  cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.chain != 'true') }}
 
 jobs:
+  watchdog:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restart the bot if no run is active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          active=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kook_bot.yml --limit 30 \
+            --json status,event \
+            --jq '[.[] | select(.event != "schedule") | select(.status != "completed")] | length')
+          if [ "$active" = "0" ]; then
+            echo "No active bot run found; starting one."
+            gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
+          else
+            echo "Bot run already active or queued ($active); nothing to do."
+          fi
+
   kook-bot:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -70,4 +97,13 @@ jobs:
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
           KOOK_MAX_RUNTIME_SECONDS: ${{ steps.runtime.outputs.seconds }}
           KOOK_MAX_MESSAGE_AGE_SECONDS: "900"
+          # Answer @mentions sent during the hand-over gap between two runs.
+          KOOK_CATCHUP_SECONDS: "600"
         run: python scripts/run_kook_bot.py
+      - name: Hand over to the next run
+        # Only after a clean finish: a bot that fails at startup (e.g. a bad token) must not
+        # loop. The watchdog restarts the chain later in that case.
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
