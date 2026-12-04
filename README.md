@@ -63,7 +63,7 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 - `discover_potential_demos(max_age_days, horror, players, mode, tag, min_score, limit)`：发现上线 1–14 天或试玩阶段的高潜力小而美 Demo，附实时在线人数、本体关注数、近 14 天更新次数与质感标记。
 - `get_game_card(appid, include_quotes)`：全语言/简中双轨好评率、人类鉴赏家名单（`feeds` 单列机器榜单）、玩家原话 + 鉴赏家锐评两条证据线、差评原话、避雷原因。
 - `resolve_game(query, limit)`：先本地 SQLite，不足再打 Steam 搜索。
-- `log_play(appid, status, note)`：`played` / `avoided` / `wishlist`，前两者自动从后续推荐里排除。
+- `log_play(appid, status, note)`：`played` / `avoided` / `wishlist`，前两者自动从后续推荐里排除。`list_play_log` 还会列出 KOOK 群投票产生的 `picked` 记录，它不参与排除。
 - `tonight_playbook`：提示词，约束客户端最多追问一轮。
 
 运行时若本地没有 `data/games.sqlite`，会自动拉 `raw.githubusercontent.com/.../main/data/games.sqlite` 到临时目录（`COOP_NIGHT_PICKER_DISABLE_CLOUD=1` 可关）；两者都没有时才走实时鉴赏家抓取。
@@ -78,6 +78,14 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 - **触发**：`@机器人`、角色提及 `(rol)...`、或裸说 `今晚玩啥 / 玩什么 / 推荐 / 联机游戏`。
 - **对话**：条件不足时只追问一轮（人数/恐怖接受度/预算，外加可选的时长），补齐后直接出结果；`4人 不恐怖 50以内 短局` 这种一句带全的直接推荐；时长会传进排序（`短局` 压低生存建造类）。
 - **其它指令**：`潜力demo / 小而美`（直接出潜力新 Demo 雷达）、`搜 <名字>`、`详情 <appid>`（与 MCP 共用同一张证据卡）、`玩过/避雷 <appid>`、`第2个不好玩，推荐点别的`、`换一批`、`撤销`。
+- **群投票**：频道里每出一份新列表（推荐、`换一批`、`第2个不好玩，推荐点别的`、`潜力demo`），机器人接着发一张卡片，每款游戏一个「投这个」按钮，编号和列表一致。
+  - 每人一票，点别的就是改票；点完会收到一条只有自己看得见的临时确认，凑齐人数的那一票直接开奖。
+  - 到时限（默认 3 分钟）或投票人数达到这次请求的人数（`4人` 就是 4 人投完）时开奖：卡片换成各游戏票数，再发一条结果消息。票最多的胜出；平票取推荐顺序靠前的，结果里会注明。没人投就只把卡片标成结束。投票期间又出了新列表，旧投票作废。
+  - 私聊不发投票卡。卡片发送失败时只剩原来的纯文本列表，其它指令照常。
+  - 胜出的游戏记成本群的 `picked`，和玩过/避雷一起存在 bot-state 分支的 `state/user_log.json`，`已记录` 里显示「🎯 群投票选中」。`picked` **不会**把游戏排除出以后的推荐，也不会覆盖已有的玩过/避雷记录。单独发 `撤销` 仍只撤最近一条玩过/避雷/想玩；撤销投票结果要发 `撤销 <AppID>`。
+  - 每次投票（选没选出都算）追加到该群的 `vote_log`，最多留 200 条：候选 AppID（按推荐顺序）、各自票数、投票人数、胜出者和它的名次 `rank`、是否平票、结束原因（`quorum` 人齐 / `timeout` 到时 / `superseded` 被新列表替换）、当次筛选条件。选中率 = 有胜出者的投票 ÷ 全部投票；`rank` 的分布就是“选中的是第几名”。
+  - 配置：`KOOK_VOTE_SECONDS` 是投票时长（秒，默认 180，设 `0` 关闭投票卡）；`KOOK_VOTE_QUORUM` 是多少人投完提前开奖（默认 `0`，即用请求里的人数）。workflow 从仓库 Settings → Variables 读这两个值，不设就用默认。
+  - **交接会丢掉进行中的投票**：投票只在当前这轮机器人的内存里。每轮约 5 小时交接一次，或 push 到 main、崩溃重启时，进行中的投票直接丢弃、不记录；旧卡片的按钮失效，点了会收到「投票卡已失效」的临时提示。为了少丢，离本轮结束不到「投票时长 + 15 秒」时不再发投票卡。按钮点击只经 WebSocket 送达，网关断线期间的点击也会丢。
 - **可靠性**：回复按 1800 字符分片发送（KOOK 有长度上限，之前 3979 字的整条回复会被拒收且无报错）；跳过 15 分钟以上的旧消息，重启不会补答昨晚的聊天；每片打印 `http=/code=/len=` 便于排查；云端记录写入失败会打印 GitHub API 的具体报错。
 - **密钥**：`KOOK_TOKEN`（Actions Secret，Libsodium SealedBox 加密上传）；可选 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL`，缺省用 `GITHUB_TOKEN` 打 GitHub Models（`openai/gpt-4o-mini`）做兜底语义解析。意图解析和中文简介共用 `llm.py`。
 
@@ -89,11 +97,12 @@ src/coop_night_picker/
   steam_client.py  # HTTP 适配层：主机回退、磁盘缓存、限速重试；社区评测页抓取
   extractor.py     # 解析鉴赏家列表 / 商店页 / 评测 JSON / 社区评测卡片，生成引文与避雷原因
   engine.py        # 唯一的筛选 + 今晚适配度排序 + 档位分组（快照、实时回退、雷达共用）
-  render.py        # KOOK 兼容的 Markdown：推荐列表、Demo 雷达、证据卡
+  render.py        # KOOK 兼容的 Markdown：推荐列表、Demo 雷达、证据卡；群投票卡片 JSON
   llm.py           # OpenAI 兼容的小客户端（GitHub Models / 自定义服务商）
   db.py            # SQLite schema 与迁移、upsert、search、snapshot_meta
   server.py        # FastMCP 工具 + 云端快照回退 + 引文挑选
-  kook_bot.py      # 意图解析、会话状态、分片回复、WS+REST 双通道、交接补答
+  state_store.py   # bot-state 分支上的群记录：玩过/避雷/想玩/选中 + 投票日志 vote_log
+  kook_bot.py      # 意图解析、会话状态、分片回复、WS+REST 双通道、交接补答、群投票
 scripts/
   build_snapshot.py / verify_snapshot.py / create_offline_fixture.py
   probe_network.py  # 四组网络/代理组合探针，输出 Clash 规则与降级建议
@@ -106,7 +115,7 @@ data/games.sqlite   # 由 CI 生成并提交；本地可缺省
 ```powershell
 python -m pip install -e .
 $env:PYTHONPATH="src"
-python -m unittest discover -s tests -q   # 86 tests
+python -m unittest discover -s tests -q   # 119 tests
 python -m coop_night_picker.server         # MCP
 ```
 
@@ -126,4 +135,4 @@ MCP 客户端配置：
 }
 ```
 
-环境变量：`COOP_NIGHT_PICKER_DB`、`COOP_NIGHT_PICKER_USER_LOG`、`COOP_NIGHT_PICKER_CLOUD_DB_URL`、`COOP_NIGHT_PICKER_DISABLE_CLOUD`、`STEAM_PROXY`、`STEAM_HOST`、`STEAM_CACHE_DIR`、`KOOK_TOKEN`、`KOOK_MAX_RUNTIME_SECONDS`、`KOOK_MAX_MESSAGE_AGE_SECONDS`、`KOOK_CATCHUP_SECONDS`、`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`。
+环境变量：`COOP_NIGHT_PICKER_DB`、`COOP_NIGHT_PICKER_USER_LOG`、`COOP_NIGHT_PICKER_CLOUD_DB_URL`、`COOP_NIGHT_PICKER_DISABLE_CLOUD`、`STEAM_PROXY`、`STEAM_HOST`、`STEAM_CACHE_DIR`、`KOOK_TOKEN`、`KOOK_MAX_RUNTIME_SECONDS`、`KOOK_MAX_MESSAGE_AGE_SECONDS`、`KOOK_CATCHUP_SECONDS`、`KOOK_VOTE_SECONDS`、`KOOK_VOTE_QUORUM`、`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`。
