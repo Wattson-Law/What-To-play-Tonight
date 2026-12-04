@@ -55,6 +55,8 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 
 纯英文简介由 LLM 生成一句中文玩法简介（`short_desc_zh`），每批 8 款，失败原因直接打印在构建日志里。旧版一次塞 25 款，回复超过 token 上限被截断，JSON 解析失败，结果一条都没写进去。
 
+翻译要在仓库 **Settings → Secrets and variables → Actions** 里配一个 OpenAI 兼容服务：`LLM_API_KEY`、`LLM_BASE_URL`（服务商给的 OpenAI 兼容地址，带不带末尾的 `/chat/completions` 都行）、`LLM_MODEL`。没配时构建日志会写 `zh summaries: skipped N (no LLM configured ...)`，简介保持英文。译好的中文会跟着快照保留，英文原文不变就不再重译，所以每天只有新上榜的游戏需要调用。以前不配也能用的 GitHub Models 已于 2026-07-30 下线，现在那个地址对所有请求都只回一个 `OK`。
+
 ## 三、消费端 A：MCP 工具
 
 `python -m coop_night_picker.server`（FastMCP）
@@ -87,7 +89,7 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
   - 配置：`KOOK_VOTE_SECONDS` 是投票时长（秒，默认 180，设 `0` 关闭投票卡）；`KOOK_VOTE_QUORUM` 是多少人投完提前开奖（默认 `0`，即用请求里的人数）。workflow 从仓库 Settings → Variables 读这两个值，不设就用默认。
   - **交接会丢掉进行中的投票**：投票只在当前这轮机器人的内存里。每轮约 5 小时交接一次，或 push 到 main、崩溃重启时，进行中的投票直接丢弃、不记录；旧卡片的按钮失效，点了会收到「投票卡已失效」的临时提示。为了少丢，离本轮结束不到「投票时长 + 15 秒」时不再发投票卡。按钮点击只经 WebSocket 送达，网关断线期间的点击也会丢。
 - **可靠性**：回复按 1800 字符分片发送（KOOK 有长度上限，之前 3979 字的整条回复会被拒收且无报错）；跳过 15 分钟以上的旧消息，重启不会补答昨晚的聊天；每片打印 `http=/code=/len=` 便于排查；云端记录写入失败会打印 GitHub API 的具体报错。
-- **密钥**：`KOOK_TOKEN`（Actions Secret，Libsodium SealedBox 加密上传）；可选 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL`，缺省用 `GITHUB_TOKEN` 打 GitHub Models（`openai/gpt-4o-mini`）做兜底语义解析。意图解析和中文简介共用 `llm.py`。
+- **密钥**：`KOOK_TOKEN`（Actions Secret，Libsodium SealedBox 加密上传）；可选 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL`（任一 OpenAI 兼容服务），用来兜底解析关键词认不出的说法；没配时机器人只按关键词解析，认不出就追问一轮。意图解析和中文简介共用 `llm.py`。
 
 ## 五、目录
 
@@ -98,7 +100,7 @@ src/coop_night_picker/
   extractor.py     # 解析鉴赏家列表 / 商店页 / 评测 JSON / 社区评测卡片，生成引文与避雷原因
   engine.py        # 唯一的筛选 + 今晚适配度排序 + 档位分组（快照、实时回退、雷达共用）
   render.py        # KOOK 兼容的 Markdown：推荐列表、Demo 雷达、证据卡；群投票卡片 JSON
-  llm.py           # OpenAI 兼容的小客户端（GitHub Models / 自定义服务商）
+  llm.py           # OpenAI 兼容的小客户端（LLM_API_KEY / LLM_BASE_URL 指定的服务商）
   db.py            # SQLite schema 与迁移、upsert、search、snapshot_meta
   server.py        # FastMCP 工具 + 云端快照回退 + 引文挑选
   state_store.py   # bot-state 分支上的群记录：玩过/避雷/想玩/选中 + 投票日志 vote_log

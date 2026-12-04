@@ -27,7 +27,6 @@ on:
 permissions:
   actions: write
   contents: write
-  models: read
 
 concurrency:
   # One bot at a time. The watchdog has its own group so it never queues behind the bot.

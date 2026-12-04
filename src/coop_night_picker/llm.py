@@ -1,12 +1,17 @@
 """Tiny OpenAI-compatible chat client shared by the KOOK intent parser and the snapshot builder.
 
-Provider selection:
-* ``LLM_API_KEY`` + ``LLM_BASE_URL`` -> that provider (``LLM_MODEL`` optional).
-* otherwise ``GITHUB_TOKEN`` -> GitHub Models (free inside Actions with ``permissions: models: read``).
-* otherwise a bare ``LLM_API_KEY`` is tried against GitHub Models (e.g. a PAT).
+Configure any OpenAI-compatible provider with ``LLM_API_KEY`` and ``LLM_BASE_URL`` (its
+base URL, with or without the trailing ``/chat/completions``), plus ``LLM_MODEL`` for
+anything that does not serve ``gpt-4o-mini``. Without a key and a base URL every call
+returns None and callers fall back: the bot asks a follow-up question, the snapshot keeps
+English-only descriptions.
 
-Empty secrets arrive in Actions as empty strings, so every variable is stripped
-before use. Failures return None and leave a one-line reason in ``last_error``.
+GitHub Models used to be the zero-config default inside Actions (``GITHUB_TOKEN``). It was
+retired on 2026-07-30 and its host now answers every request with a plain-text "OK", which
+showed up as a JSONDecodeError in the build log, so it is no longer tried.
+
+Empty secrets arrive in Actions as empty strings, so every variable is stripped before use.
+Failures return None and leave a one-line reason in ``last_error``.
 """
 from __future__ import annotations
 
@@ -20,8 +25,8 @@ try:
 except ImportError:  # pragma: no cover
     httpx = None
 
-GITHUB_MODELS_URL = "https://models.github.ai/inference"
-GITHUB_DEFAULT_MODEL = "openai/gpt-4o-mini"
+DEFAULT_MODEL = "gpt-4o-mini"
+NOT_CONFIGURED = "no LLM configured (set LLM_API_KEY and LLM_BASE_URL)"
 last_error: str = ""
 
 
@@ -30,17 +35,13 @@ def _env(name: str) -> str:
 
 
 def config() -> dict[str, Any] | None:
+    """The configured provider, or None when LLM_API_KEY or LLM_BASE_URL is missing."""
     key, base, model = _env("LLM_API_KEY"), _env("LLM_BASE_URL").rstrip("/"), _env("LLM_MODEL")
-    if key and base:
-        github = "models.github.ai" in base
-        default = GITHUB_DEFAULT_MODEL if github else "gpt-4o-mini"
-        return {"api_key": key, "base_url": base, "model": model or default, "github": github}
-    token = _env("GITHUB_TOKEN") or key
-    if not token:
+    if not key or not base:
         return None
-    # GitHub Models wants publisher-qualified ids ("openai/gpt-4o-mini").
-    gh_model = model if "/" in model else GITHUB_DEFAULT_MODEL
-    return {"api_key": token, "base_url": GITHUB_MODELS_URL, "model": gh_model, "github": True}
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    return {"api_key": key, "base_url": base, "model": model or DEFAULT_MODEL}
 
 
 def _extract_json(content: str) -> Any:
@@ -60,31 +61,36 @@ def chat_json(system: str, user: str, *, max_tokens: int = 400, timeout: float =
     global last_error
     cfg = config()
     if cfg is None or httpx is None:
-        last_error = "no LLM credentials configured"
+        last_error = NOT_CONFIGURED
         return None
     headers = {"Authorization": f"Bearer {cfg['api_key']}", "Content-Type": "application/json"}
-    if cfg["github"]:
-        headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
     body = {
         "model": cfg["model"],
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    where = f"{cfg['base_url']} ({cfg['model']})"
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(f"{cfg['base_url']}/chat/completions", headers=headers, json=body)
-        if resp.status_code != 200:
-            last_error = f"HTTP {resp.status_code} from {cfg['base_url']} ({cfg['model']}): {resp.text[:200]}"
-            return None
-        choice = resp.json()["choices"][0]
-        content = choice["message"]["content"] or ""
-        try:
-            return _extract_json(content)
-        except ValueError:
-            reason = choice.get("finish_reason")
-            last_error = f"unparseable JSON (finish_reason={reason}): {content[:120]!r}"
-            return None
     except Exception as exc:
         last_error = f"{type(exc).__name__}: {exc}"
+        return None
+    if resp.status_code != 200:
+        last_error = f"HTTP {resp.status_code} from {where}: {resp.text[:200]}"
+        return None
+    try:
+        choice = resp.json()["choices"][0]
+        content = choice["message"]["content"] or ""
+    except (ValueError, KeyError, IndexError, TypeError):
+        # A 200 that is not a chat completion means a wrong or retired endpoint, not a bad model reply.
+        kind = resp.headers.get("content-type", "?")
+        last_error = f"HTTP 200 from {where} is not a chat completion ({kind}): {resp.text[:120]!r}"
+        return None
+    try:
+        return _extract_json(content)
+    except ValueError:
+        reason = choice.get("finish_reason")
+        last_error = f"unparseable JSON (finish_reason={reason}): {content[:120]!r}"
         return None

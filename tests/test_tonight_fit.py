@@ -398,7 +398,7 @@ class BuildSnapshotCommunityFallbackTest(unittest.TestCase):
             return {str(row["appid"]): "四人合作的混乱派对游戏。" for row in batch} | {"999": "不该出现"}
 
         with (
-            mock.patch.object(llm, "config", return_value={"github": True}),
+            mock.patch.object(llm, "config", return_value={"api_key": "k", "base_url": "https://llm.example/v1", "model": "m"}),
             mock.patch.object(llm, "chat_json", side_effect=fake_chat),
         ):
             out = build_snapshot.translate_english_descriptions(items, max_items=40)

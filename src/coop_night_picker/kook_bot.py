@@ -346,9 +346,9 @@ def _meaningful(value: Any) -> bool:
 
 
 def call_llm_for_params(user_text: str) -> dict[str, Any] | None:
-    """Optional free-text fallback via GitHub Models (GITHUB_TOKEN) or a custom LLM_API_KEY/LLM_BASE_URL."""
+    """Optional free-text fallback through the LLM in LLM_API_KEY/LLM_BASE_URL (see llm.py); None without one."""
     guess = llm.chat_json(_LLM_INTENT_PROMPT, user_text, max_tokens=150, timeout=10.0)
-    if guess is None and llm.last_error and "no LLM credentials" not in llm.last_error:
+    if guess is None and llm.last_error and llm.last_error != llm.NOT_CONFIGURED:
         print(f"LLM intent parse skipped: {llm.last_error}", flush=True)
     return guess if isinstance(guess, dict) else None
 
