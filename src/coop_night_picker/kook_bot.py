@@ -100,7 +100,7 @@ _UNMENTIONED_CMD_RE = re.compile(
     r"(?:今晚玩什么|今晚玩啥|开黑玩什么|开黑玩啥|推荐联机|推荐个联机|联机游戏推荐|"
     r"潜力\s*(?:demo|试玩|新游|小游戏)|小而美|新\s*demo|最新\s*demo|demo\s*雷达|新试玩|挖宝|"
     r"^/(?:start|help)\b|^搜\s+\S+|^详情\s*\d{3,10}\b|^(?:玩过|避雷|拉黑|想玩)\s*\d{3,10}\b|"
-    r"^(?:已记录|我的记录|玩过列表|避雷名单|已排除|撤销|换一批)$)",
+    r"^(?:已记录|我的记录|玩过列表|避雷名单|已排除|撤销|换一批|推荐统计|本群统计|开黑统计|选中率)$)",
     re.I,
 )
 _FOLLOWUP_FEEDBACK_RE = re.compile(
@@ -115,6 +115,8 @@ _DISLIKE_WORDS_RE = re.compile(r"(?:不好玩|没意思|不想玩|不喜欢|不�
 _WISHLIST_WORDS_RE = re.compile(r"(?:收藏|加愿望单)")
 _LIST_LOG_RE = re.compile(r"^(?:查看|看看)?(?:已记录|我的记录|玩过列表|避雷名单|已排除|排除列表|记录列表)$")
 _UNDO_RE = re.compile(r"^(?:撤销|撤回|恢复|取消排除|取消避雷|取消玩过)(?:\s+(.+))?$")
+# Recommendation-quality stats from the group votes (stats.py). The longer forms also work without an @.
+_STATS_RE = re.compile(r"^(?:查看|看看)?(?:推荐统计|本群统计|开黑统计|投票统计|选中率|统计|数据)$")
 _CN_IDX_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6}
 _FEEDBACK_TTL_SECONDS = 900.0
 _BARE_GREETINGS = {"今晚玩什么", "今晚玩啥", "玩什么", "玩啥", "推荐", "在吗", "说话", "/start", "/help", "你好", "hi", "hello"}
@@ -230,6 +232,9 @@ def parse_intent_from_text(
     m_search = re.search(r"^(?:搜|搜索|查|查找)\s+(.+)$", cleaned)
     if m_search:
         return {"action": "search", "query": m_search.group(1).strip()}
+
+    if _STATS_RE.match(cleaned):
+        return {"action": "stats"}
 
     fb = _parse_feedback_intent(cleaned, recent_recs=recent_recs)
     if fb is not None:
@@ -378,12 +383,16 @@ class KookBotSession:
         action: str,
         params: dict[str, Any],
         shown: list[dict[str, Any]],
+        *,
+        trigger: str = "fresh",
     ) -> None:
+        """Offer a vote on ``shown``. ``trigger`` says what brought the list: fresh, reroll or feedback (for stats)."""
         if len(shown) < VOTE_MIN_CANDIDATES:
             return
         self.vote_offers[channel_id] = {
             "scope": scope_key,
             "action": action,
+            "trigger": trigger,
             "query": dict(params),
             "candidates": [dict(g) for g in shown],
             "party_size": _coerce_players(params.get("players"), 4),
@@ -607,6 +616,10 @@ class KookBotSession:
             lines.append("\n💡 发 `撤销` 撤回最新一条，或 `取消排除 <AppID/游戏名>` 恢复推荐。")
             return "\n".join(lines)
 
+        if intent["action"] == "stats":
+            self.last_reply_at[channel_id] = now
+            return server.recommendation_stats(scope=scope_key)["markdown"]
+
         if intent["action"] == "undo":
             self.last_reply_at[channel_id] = now
             target_text = str(intent.get("target_text") or "").strip()
@@ -658,7 +671,7 @@ class KookBotSession:
             if res.get("status") != "ok" or not shown or not res.get("markdown_preview"):
                 self.session_shown[channel_id] = set()
                 return "这组条件下的备选都看完啦！可以换个筛选条件，或者发 `@我 潜力demo` 挖刚上架的新试玩。"
-            self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown)
+            self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown, trigger="reroll")
             return res["markdown_preview"]
 
         if intent["action"] == "feedback":
@@ -697,7 +710,7 @@ class KookBotSession:
                     reset_session_shown=False,
                 )
                 if res.get("status") == "ok" and shown and res.get("markdown_preview"):
-                    self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown)
+                    self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown, trigger="feedback")
                     return f"{confirm}\n\n{res['markdown_preview']}"
                 return f"{confirm}\n\n当前条件下暂时没有更多备选了，试试放宽条件或发 `@我 潜力demo`！"
             return confirm
@@ -948,6 +961,7 @@ class VoteRound:
     quorum: int
     action: str = "recommend"
     query: dict[str, Any] = field(default_factory=dict)
+    trigger: str = "fresh"  # what brought the list: fresh | reroll | feedback
     msg_id: str = ""
     ballots: dict[str, int] = field(default_factory=dict)  # user id -> appid; a new click replaces the old one
     result: VoteResult | None = None
@@ -999,6 +1013,7 @@ class VoteRound:
             "at": result.closed_at,
             "opened_at": self.opened_at,
             "action": self.action,
+            "trigger": self.trigger,
             "reason": result.reason,
             "candidates": [g["appid"] for g in self.candidates],
             "counts": list(result.counts),
@@ -1027,6 +1042,7 @@ class VoteBook:
         quorum: int,
         action: str = "recommend",
         query: dict[str, Any] | None = None,
+        trigger: str = "fresh",
     ) -> VoteRound:
         vote_id = secrets.token_hex(6)
         while vote_id in self.rounds:
@@ -1041,6 +1057,7 @@ class VoteBook:
             quorum=quorum,
             action=action,
             query=dict(query or {}),
+            trigger=trigger,
         )
         self.rounds[vote_id] = rnd
         self.by_channel[channel_id] = vote_id
@@ -1212,6 +1229,7 @@ class VoteCoordinator:
             quorum=quorum,
             action=str(offer.get("action") or "recommend"),
             query=offer.get("query") or {},
+            trigger=str(offer.get("trigger") or "fresh"),
         )
         card = render.vote_card(rnd.vote_id, rnd.candidates, closes_at=rnd.closes_at, quorum=quorum)
         body = await _kook_post(
