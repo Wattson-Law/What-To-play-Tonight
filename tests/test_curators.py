@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +13,17 @@ import httpx
 
 from coop_night_picker import constants, db, extractor, kook_bot, server
 from coop_night_picker.steam_client import SteamClient
+
+
+@contextmanager
+def _bundled_snapshot_copy():
+    """Recommend from a temp copy of data/games.sqlite: opening a snapshot migrates its schema,
+    and tests must never rewrite the committed file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "games.sqlite"
+        shutil.copyfile(server.DEFAULT_DB_PATH, copy)
+        with mock.patch.multiple(server, DB_PATH=copy, USER_LOG_PATH=Path(tmp) / "user_log.json"):
+            yield copy
 
 
 SAMPLE_CURATOR_HTML = """
@@ -224,7 +237,7 @@ class CuratorPipelineTest(unittest.TestCase):
 
     def test_kook_bot_session_two_turn_and_direct_recommend(self):
         session = kook_bot.KookBotSession(cooldown_sec=0.0)
-        with mock.patch.object(kook_bot, "call_llm_for_params", return_value=None):
+        with _bundled_snapshot_copy(), mock.patch.object(kook_bot, "call_llm_for_params", return_value=None):
             first = session.handle_message("chan-1", "(met)2682988118(met) 今晚玩什么", is_mentioned=True)
             self.assertIn("开黑选游助手", first)
             second = session.handle_message("chan-1", "4人 恐怖 免费 独立", is_mentioned=False)
@@ -232,7 +245,7 @@ class CuratorPipelineTest(unittest.TestCase):
 
     def test_kook_bot_handles_role_mention_and_wan_sha_variant(self):
         session = kook_bot.KookBotSession(cooldown_sec=0.0)
-        with mock.patch.object(kook_bot, "call_llm_for_params", return_value=None):
+        with _bundled_snapshot_copy(), mock.patch.object(kook_bot, "call_llm_for_params", return_value=None):
             reply = session.handle_message("chan-role", "(rol)77999772(rol) 今晚玩啥", is_mentioned=False)
             self.assertIsNotNone(reply)
             self.assertIn("开黑选游助手", reply)

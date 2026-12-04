@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from . import server
+from . import engine, llm, render, server
 
 KOOK_API_BASE = "https://www.kookapp.cn/api/v3"
 KOOK_CONTENT_LIMIT = 1800
@@ -317,43 +317,30 @@ def parse_intent_from_text(
     return {"action": "ask", "params": params}
 
 
+_LLM_INTENT_PROMPT = (
+    "把用户的 Steam 联机开黑需求解析成 JSON，只能包含这些字段：\n"
+    '{"players":2到16的整数或null,'
+    '"horror":"none|mild|scary|any|null",'
+    '"budget":"free_or_demo|under_50|any_paid|any|null",'
+    '"mode":"online|local|null",'
+    '"tag":"独立|demo|生存|解谜|肉鸽|沙盒|射击|欢乐|null",'
+    '"session_duration":"short|medium|long|null"}\n'
+    "规则：没提到的字段填 null；不恐怖/胆小=none，微恐=mild，越吓人越好=scary；"
+    "白嫖/免费/试玩=free_or_demo，50元以内/便宜=under_50，只要买断=any_paid；同屏/分屏=local；"
+    "下班玩一局/半小时/短局=short，一两个小时=medium，通宵/长线开荒=long。只输出 JSON，不要解释。"
+)
+
+
+def _meaningful(value: Any) -> bool:
+    return value not in (None, "", "null", "None")
+
+
 def call_llm_for_params(user_text: str) -> dict[str, Any] | None:
-    """Optional LLM parser using free GitHub Models (GITHUB_TOKEN) or custom LLM_API_KEY."""
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("GITHUB_TOKEN")
-    if not api_key:
-        return None
-    base_url = (os.getenv("LLM_BASE_URL") or "https://models.github.ai/inference").rstrip("/")
-    default_model = "openai/gpt-4o-mini" if "models.github.ai" in base_url else "gpt-4o-mini"
-    model = os.getenv("LLM_MODEL") or default_model
-    prompt = (
-        "将用户的联机游戏需求解析为JSON对象，字段仅限："
-        '{"horror":"none|mild|scary|any|null","budget":"free_or_demo|under_50|any|null",'
-        '"players":2~8或null,"mode":"online|local","tag":"独立|demo|生存|解谜|肉鸽|沙盒|射击|欢乐|null"}。'
-        "只输出纯JSON，不要代码块。"
-    )
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            r = client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": prompt},
-                        {"role": "user", "content": user_text},
-                    ],
-                    "temperature": 0.0,
-                    "max_tokens": 120,
-                },
-            )
-            if r.status_code == 200:
-                content = r.json()["choices"][0]["message"]["content"].strip()
-                m = re.search(r"\{.*\}", content, re.S)
-                if m:
-                    return json.loads(m.group(0))
-    except Exception:
-        return None
-    return None
+    """Optional free-text fallback via GitHub Models (GITHUB_TOKEN) or a custom LLM_API_KEY/LLM_BASE_URL."""
+    guess = llm.chat_json(_LLM_INTENT_PROMPT, user_text, max_tokens=150, timeout=10.0)
+    if guess is None and llm.last_error and "no LLM credentials" not in llm.last_error:
+        print(f"LLM intent parse skipped: {llm.last_error}", flush=True)
+    return guess if isinstance(guess, dict) else None
 
 
 class KookBotSession:
@@ -440,6 +427,7 @@ class KookBotSession:
                 players=_coerce_players(params.get("players"), 4),
                 mode=params.get("mode", "online"),
                 tag=params.get("tag"),
+                session_duration=params.get("session_duration"),
                 confirmed=True,
                 limit_per_tier=3,
                 scope=scope_key,
@@ -538,45 +526,7 @@ class KookBotSession:
             card = server.get_game_card(intent["appid"])
             if card.get("status") != "ok":
                 return f"未在库中找到 AppID `{intent['appid']}`，可以用 `搜 游戏名` 先查一下。"
-            if card["is_free"]:
-                price_str = "`免费`"
-            elif card.get("price_cny"):
-                price_str = f"`¥{float(card['price_cny']):g}`"
-                if card.get("has_demo"):
-                    price_str += " `含Demo`"
-            elif card.get("has_demo"):
-                price_str = "`免费试玩Demo`"
-            else:
-                price_str = "`待定`"
-
-            meta = [price_str]
-            if card.get("max_players"):
-                meta.append(f"`最多{card['max_players']}人`")
-            pos_str = f"{float(card.get('positive_pct') or 0):.1f}%"
-            review_line = f"{card['stars']} {card['review_tier']}（好评 {pos_str}"
-            if card.get("schinese_pct") is not None:
-                review_line += f"｜简中 {float(card['schinese_pct']):.1f}%"
-            review_line += "）"
-
-            lines = [
-                f"**🎮 {server._fmt_title(card['name'])}**  {' · '.join(meta)}  `AppID: {card['appid']}`",
-                f"📊 {review_line}",
-            ]
-            if card.get("current_players") or card.get("followers"):
-                early = []
-                if card.get("current_players"):
-                    early.append(f"在线 **{card['current_players']}** 人")
-                if card.get("followers"):
-                    early.append(f"关注 **{card['followers']}** 人")
-                lines.append(f"📈 {' · '.join(early)}")
-            human_curators = [c for c in (card.get("curators") or []) if not str(c).startswith("Steam")]
-            if human_curators:
-                lines.append(f"🏅 鉴赏家推荐：{'、'.join(human_curators[:4])}")
-            quotes = card.get("positive_quotes") or []
-            if quotes:
-                lines.append(f"> {server._truncate(quotes[0].get('quote_text'), 110)}")
-            lines.append(f"🔗 [Steam 商店页](https://store.steampowered.com/app/{card['appid']}/)")
-            return "\n".join(lines)
+            return render.game_card_markdown(card)
 
         if intent["action"] == "search":
             self.last_reply_at[channel_id] = now
@@ -723,7 +673,9 @@ class KookBotSession:
             cleaned_for_llm = _strip_mentions(stripped, bot_name=self.bot_name)
             if len(cleaned_for_llm) > 6 and cleaned_for_llm.lower() not in _BARE_GREETINGS:
                 llm_guess = call_llm_for_params(cleaned_for_llm)
-                if isinstance(llm_guess, dict) and any(llm_guess.get(k) for k in ("horror", "budget", "tag", "players")):
+                if isinstance(llm_guess, dict) and any(
+                    _meaningful(llm_guess.get(k)) for k in ("horror", "budget", "tag", "players", "session_duration")
+                ):
                     p = intent["params"]
                     if llm_guess.get("horror") in _VALID_HORROR:
                         p["horror"] = llm_guess["horror"]
@@ -731,10 +683,12 @@ class KookBotSession:
                         p["budget"] = llm_guess["budget"]
                     if llm_guess.get("mode") in _VALID_MODE:
                         p["mode"] = llm_guess["mode"]
-                    if llm_guess.get("players") not in (None, "null", ""):
+                    if _meaningful(llm_guess.get("players")):
                         p["players"] = _coerce_players(llm_guess["players"], 4)
-                    if llm_guess.get("tag") not in (None, "null", ""):
+                    if _meaningful(llm_guess.get("tag")):
                         p["tag"] = str(llm_guess["tag"]).strip()
+                    if _meaningful(llm_guess.get("session_duration")):
+                        p["session_duration"] = engine.normalize_session(llm_guess["session_duration"])
                     p.setdefault("players", 4)
                     p.setdefault("horror", "any")
                     p.setdefault("budget", "any")
@@ -769,11 +723,83 @@ class KookBotSession:
             missing.append("**恐怖接受度**：不恐怖 / 微恐 / 越吓人越好 / 都行")
         if not params.get("budget"):
             missing.append("**预算**：免费或Demo / 50元以内 / 价格不限")
-        if not missing:
+        if not params.get("session_duration"):
+            missing.append("**时长（可选）**：短局半小时 / 一两个小时 / 通宵不限")
+        if len(missing) == 1 and not params.get("tag"):
             missing.append("**偏好标签（可选）**：独立 / Demo / 生存 / 解谜 / 肉鸽 / 沙盒 / 欢乐")
         header = "🎮 **今晚玩什么 · 还差一点信息**" if in_pending else "🎮 **今晚玩什么 · 开黑选游助手**"
         numbered = "\n".join(f"{i}. {item}" for i, item in enumerate(missing, 1))
-        return f"{header}\n直接回一句就行（不用再次@我），例如 `4人 不恐怖 50以内`：\n{numbered}"
+        return f"{header}\n直接回一句就行（不用再次@我），例如 `4人 不恐怖 50以内 短局`：\n{numbered}"
+
+
+STARTUP_CATCHUP_SECONDS = 600.0
+_CHANNEL_MESSAGE_TYPES = {1, 9, 10}
+
+
+def _channel_message_kwargs(message: dict[str, Any], channel_id: str, bot_id: str) -> dict[str, Any]:
+    """Turn a REST ``/message/list`` item into ``process_incoming`` keyword arguments."""
+    author = message.get("author") or {}
+    content = str(message.get("content") or "")
+    mentions = [str(x) for x in (message.get("mention") or [])]
+    mention_roles = [str(x) for x in (message.get("mention_roles") or [])]
+    is_mentioned = (
+        bot_id in mentions
+        or bool(mention_roles)
+        or f"(met){bot_id}(met)" in content
+        or "(rol)" in content
+    )
+    return {
+        "channel_id": channel_id,
+        "msg_id": str(message.get("id") or ""),
+        "author_id": str(author.get("id") or ""),
+        "is_bot": bool(author.get("bot")),
+        "content": content,
+        "is_mentioned": is_mentioned,
+        "is_dm": False,
+        "created_ms": message.get("create_time"),
+    }
+
+
+def _quoted_id(message: dict[str, Any]) -> str:
+    quote = message.get("quote")
+    if not isinstance(quote, dict):
+        return ""
+    return str(quote.get("id") or quote.get("msg_id") or quote.get("rong_id") or "")
+
+
+def startup_backlog(
+    items: list[dict[str, Any]],
+    bot_id: str,
+    *,
+    now: float,
+    window_seconds: float = STARTUP_CATCHUP_SECONDS,
+) -> list[dict[str, Any]]:
+    """Recent channel messages the bot never answered, e.g. sent while the Actions runner restarted.
+
+    Every bot reply quotes the message it answers, so a message is "answered" when one of the
+    bot's own messages in the same page quotes it. Older messages, bot messages and system
+    events are left alone. Returned oldest first.
+    """
+    if window_seconds <= 0:
+        return []
+    answered = {_quoted_id(m) for m in items if str((m.get("author") or {}).get("id") or "") == bot_id}
+    answered.discard("")
+    backlog = []
+    for m in items:
+        mid = str(m.get("id") or "")
+        author = m.get("author") or {}
+        if not mid or mid in answered or author.get("bot") or str(author.get("id") or "") == bot_id:
+            continue
+        if m.get("type") not in _CHANNEL_MESSAGE_TYPES:
+            continue
+        try:
+            age = now - float(m.get("create_time")) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if age <= window_seconds:
+            backlog.append(m)
+    backlog.sort(key=lambda m: float(m.get("create_time") or 0))
+    return backlog
 
 
 async def _kook_get_json(
@@ -860,6 +886,10 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
         session = KookBotSession(bot_name=bot_name)
         seen_msg_ids: set[str] = set()
         max_message_age_seconds = int(os.getenv("KOOK_MAX_MESSAGE_AGE_SECONDS", "900"))
+        catchup_seconds = float(os.getenv("KOOK_CATCHUP_SECONDS", str(STARTUP_CATCHUP_SECONDS)))
+        if max_message_age_seconds > 0:
+            catchup_seconds = min(catchup_seconds, float(max_message_age_seconds))
+        backlog: list[tuple[str, dict[str, Any]]] = []
         ws_connected = False
 
         # Pull cloud-persisted play/dislike logs from GitHub bot-state branch on startup
@@ -870,7 +900,9 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
         except Exception as exc:
             print(f"Cloud user log sync warning: {exc}", flush=True)
 
-        # Discover text channels and snapshot existing message IDs on startup (without pre-warming pending dialogs)
+        # Discover text channels and snapshot existing message IDs on startup (without pre-warming pending dialogs).
+        # Messages from the last few minutes that no bot reply quotes are kept for a catch-up pass: they were
+        # most likely sent while the previous Actions run was handing over to this one.
         text_channels: list[str] = []
         channel_to_guild: dict[str, str] = {}
         try:
@@ -892,9 +924,13 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                             m_data = await _kook_get_json(
                                 http, "/message/list", params={"target_id": cid, "page_size": 20}, attempts=2, deadline=deadline
                             )
-                            for m in m_data.get("data", {}).get("items", []):
-                                if m.get("id"):
+                            history = m_data.get("data", {}).get("items", []) or []
+                            fresh = startup_backlog(history, bot_id, now=time.time(), window_seconds=catchup_seconds)
+                            fresh_ids = {str(m["id"]) for m in fresh}
+                            for m in history:
+                                if m.get("id") and str(m["id"]) not in fresh_ids:
                                     seen_msg_ids.add(str(m["id"]))
+                            backlog.extend((cid, m) for m in fresh)
                         except Exception as exc:
                             print(f"Channel history warning channel={cid}: {exc}", flush=True)
         except Exception as exc:
@@ -988,29 +1024,10 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                             mid = str(m.get("id") or "")
                             if not mid or mid in seen_msg_ids:
                                 continue
-                            if m.get("type") not in {1, 9, 10}:
+                            if m.get("type") not in _CHANNEL_MESSAGE_TYPES:
                                 seen_msg_ids.add(mid)
                                 continue
-                            author = m.get("author") or {}
-                            content = str(m.get("content") or "")
-                            mentions = [str(x) for x in (m.get("mention") or [])]
-                            mention_roles = [str(x) for x in (m.get("mention_roles") or [])]
-                            is_mentioned = (
-                                bot_id in mentions
-                                or bool(mention_roles)
-                                or f"(met){bot_id}(met)" in content
-                                or "(rol)" in content
-                            )
-                            await process_incoming(
-                                channel_id=cid,
-                                msg_id=mid,
-                                author_id=str(author.get("id") or ""),
-                                is_bot=bool(author.get("bot")),
-                                content=content,
-                                is_mentioned=is_mentioned,
-                                is_dm=False,
-                                created_ms=m.get("create_time"),
-                            )
+                            await process_incoming(**_channel_message_kwargs(m, cid, bot_id))
                         if len(text_channels) > 1:
                             await asyncio.sleep(0.2)
                     except asyncio.CancelledError:
@@ -1034,6 +1051,18 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                     raise
                 except Exception as exc:
                     print(f"Snapshot refresh warning: {exc}", flush=True)
+
+        if backlog:
+            backlog.sort(key=lambda pair: float(pair[1].get("create_time") or 0))
+            print(f"Catching up {len(backlog)} recent unanswered message(s) from the restart gap", flush=True)
+            last_channel = ""
+            for cid, m in backlog:
+                if time.time() >= deadline:
+                    break
+                if cid == last_channel and session.cooldown_sec > 0:
+                    await asyncio.sleep(session.cooldown_sec)
+                last_channel = cid
+                await process_incoming(**_channel_message_kwargs(m, cid, bot_id))
 
         poll_task = asyncio.create_task(poll_channels())
         refresh_task = asyncio.create_task(refresh_snapshot_loop())

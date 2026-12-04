@@ -7,7 +7,14 @@ import math
 import re
 from collections import Counter
 
-from .constants import CATEGORY_ZH, INDIE_PUBLISHER_WHITELIST, NEGATIVE_CURATOR_PATTERNS, REVIEW_KEYWORDS, TAG_ZH
+from .constants import (
+    AVOID_DIMENSION_ZH,
+    CATEGORY_ZH,
+    INDIE_PUBLISHER_WHITELIST,
+    NEGATIVE_CURATOR_PATTERNS,
+    REVIEW_KEYWORDS,
+    TAG_ZH,
+)
 
 try:
     from bs4 import BeautifulSoup
@@ -438,6 +445,86 @@ def parse_appreviews(payload):
     }
 
 
+REVIEW_URL_RE = re.compile(r"^https://steamcommunity\.com/(?:profiles|id)/([^/]+)/recommended/(\d+)/?")
+_HELPFUL_RE = re.compile(r"(\d[\d,]*)\s*(?:人觉得这篇评测有价值|people found this review helpful|person found this review helpful)")
+_FUNNY_RE = re.compile(r"(\d[\d,]*)\s*(?:人觉得这篇评测很欢乐|people found this review funny|person found this review funny)")
+_HOURS_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*(?:小时|hrs?)")
+
+
+def _int_or_zero(match) -> int:
+    return int(match.group(1).replace(",", "")) if match else 0
+
+
+def parse_community_reviews(raw_html, appid=None) -> list[dict]:
+    """Parse the Steam Community hub review page (``/app/<id>/homecontent/``) into appreviews-shaped dicts.
+
+    Steam's ``/appreviews/`` JSON endpoint now redirects anonymous clients to the store front,
+    while the community hub still serves the same reviews as HTML cards. Each card becomes
+    ``{"review", "voted_up", "votes_up", "votes_funny", "recommendationid", "author", "review_url", "appid"}``
+    so :func:`extract_quotes` can take quotes verbatim from ``review``.
+    """
+    if not raw_html or not isinstance(raw_html, str) or BeautifulSoup is None:
+        return []
+    soup = BeautifulSoup(raw_html, "html.parser")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for card in soup.select("div.apphub_Card"):
+        url = str(card.get("data-modal-content-url") or "").strip()
+        m_url = REVIEW_URL_RE.match(url)
+        if not m_url:
+            continue
+        author_key, url_appid = m_url.group(1), int(m_url.group(2))
+        if appid is not None and url_appid != int(appid):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+
+        thumb = card.select_one(".vote_header .thumb img")
+        thumb_src = str(thumb.get("src") or "") if thumb else ""
+        title_el = card.select_one(".vote_header .title")
+        title = title_el.get_text(strip=True) if title_el else ""
+        if "thumbsUp" in thumb_src:
+            voted_up = True
+        elif "thumbsDown" in thumb_src:
+            voted_up = False
+        elif title:
+            voted_up = not (title.startswith("不推荐") or title.lower().startswith("not recommended"))
+        else:
+            continue
+
+        helpful_el = card.select_one(".found_helpful")
+        helpful = helpful_el.get_text(" ", strip=True) if helpful_el else ""
+        hours_el = card.select_one(".vote_header .hours")
+        m_hours = _HOURS_RE.search(hours_el.get_text(" ", strip=True)) if hours_el else None
+        playtime_min = int(float(m_hours.group(1).replace(",", "")) * 60) if m_hours else 0
+
+        body = card.select_one(".apphub_CardTextContent")
+        if body is None:
+            continue
+        for meta in body.find_all("div"):
+            meta.decompose()  # date_posted / early_access_review / received_compensation badges
+        for br in body.find_all("br"):
+            br.replace_with("\n")
+        lines = [" ".join(line.split()) for line in body.get_text().split("\n")]
+        text = "\n".join(line for line in lines if line).strip()
+        if not text:
+            continue
+        out.append(
+            {
+                "review": text,
+                "voted_up": voted_up,
+                "votes_up": _int_or_zero(_HELPFUL_RE.search(helpful)),
+                "votes_funny": _int_or_zero(_FUNNY_RE.search(helpful)),
+                "recommendationid": f"community:{url_appid}:{author_key}",
+                "author": {"steamid": author_key, "playtime_at_review": playtime_min},
+                "review_url": url,
+                "appid": url_appid,
+            }
+        )
+    return out
+
+
 def extract_quotes(raw_review, voted_up=True, max_quotes=3, appid=None):
     text = raw_review.get("review", "") if isinstance(raw_review, dict) else str(raw_review)
     votes = int(raw_review.get("votes_up", 0)) if isinstance(raw_review, dict) else 0
@@ -475,13 +562,14 @@ def extract_quotes(raw_review, voted_up=True, max_quotes=3, appid=None):
 
 
 def build_avoid_reasons(reviews):
+    """Count negative reviews that mention network trouble or deal-breakers, worded for people."""
     c = Counter()
     for r in reviews:
         ds = {d for q in extract_quotes(r, False, 99) for d in q["dimensions_json"]}
         for d in ds:
-            if d in {"network", "dealbreaker"}:
+            if d in AVOID_DIMENSION_ZH:
                 c[d] += 1
-    return [f"{k}({v}条提及)" for k, v in c.items()]
+    return [f"{AVOID_DIMENSION_ZH[k]}({v}条差评提及)" for k, v in c.most_common()]
 
 
 def derive_review_summary(props):

@@ -4,7 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .constants import TAG_ALIASES
+from . import engine
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS games (
     appid INTEGER PRIMARY KEY,
@@ -52,7 +52,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS games (
     developers_json TEXT,
     publishers_json TEXT,
     potential_score REAL DEFAULT 0.0,
-    is_demo_radar INTEGER DEFAULT 0
+    is_demo_radar INTEGER DEFAULT 0,
+    feeds_json TEXT
 );
 CREATE TABLE IF NOT EXISTS game_quotes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +74,10 @@ CREATE TABLE IF NOT EXISTS demo_metrics_history (
     followers INTEGER DEFAULT 0,
     PRIMARY KEY (appid, snapshot_date)
 );
+CREATE TABLE IF NOT EXISTS snapshot_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_games_filter ON games(online_coop,horror_level,is_free,has_demo,review_score DESC);
 CREATE INDEX IF NOT EXISTS idx_quotes_appid ON game_quotes(appid,voted_up);
 CREATE INDEX IF NOT EXISTS idx_demo_metrics_date ON demo_metrics_history(appid,snapshot_date DESC);"""
@@ -85,6 +90,7 @@ JSON_FIELDS = {
     "curators_json",
     "developers_json",
     "publishers_json",
+    "feeds_json",
 }
 
 
@@ -121,6 +127,7 @@ def init_db(conn_or_path):
         ("publishers_json", "TEXT"),
         ("potential_score", "REAL DEFAULT 0.0"),
         ("is_demo_radar", "INTEGER DEFAULT 0"),
+        ("feeds_json", "TEXT"),
     ]
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
@@ -220,23 +227,29 @@ def search_games(conn, query, limit=20):
     ]
 
 
-def _matches_tag(row_dict: dict, tag: str | None) -> bool:
-    if not tag:
-        return True
-    key = tag.strip().lower()
-    targets = {t.lower() for t in TAG_ALIASES.get(key, [tag.strip()])}
-    if key in {"demo", "试玩", "new_demo", "新品试玩"} and row_dict.get("has_demo"):
-        return True
-    haystack = []
-    for field in ("tags_json", "categories_json"):
-        vals = row_dict.get(field) or []
-        if isinstance(vals, list):
-            haystack.extend(str(v).lower() for v in vals)
-        elif vals:
-            haystack.append(str(vals).lower())
-    haystack.append(str(row_dict.get("name", "")).lower())
-    haystack.append(str(row_dict.get("short_desc", "")).lower())
-    return any(t in item or item in t for t in targets for item in haystack if item)
+def get_quotes(conn, appid: int) -> list[dict]:
+    return [_decode(r) for r in conn.execute("SELECT * FROM game_quotes WHERE appid=?", (int(appid),))]
+
+
+def get_snapshot_meta(conn) -> dict[str, str]:
+    """Build facts written by build_snapshot.py (built_at, counts, review source). Empty for old snapshots."""
+    try:
+        return {str(k): str(v) for k, v in conn.execute("SELECT key, value FROM snapshot_meta")}
+    except sqlite3.Error:
+        return {}
+
+
+def set_snapshot_meta(conn, **values) -> None:
+    conn.executemany(
+        "INSERT INTO snapshot_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [(str(k), str(v)) for k, v in values.items()],
+    )
+    conn.commit()
+
+
+# Filter semantics live in engine.py; these names stay for existing callers.
+_matches_tag = engine.tag_ok
+is_playable_game = engine.is_playable
 
 
 PLAYABLE_SQL = (
@@ -251,53 +264,17 @@ PLAYABLE_SQL = (
 )
 
 
-def is_playable_game(game: dict) -> bool:
-    """Return True only if the game can actually be downloaded/played tonight (released, free, or has Demo)."""
-    is_free = bool(game.get("is_free"))
-    has_demo = bool(game.get("has_demo")) or str(game.get("type", "")).lower() == "demo"
-    if is_free or has_demo:
-        return True
-    if game.get("coming_soon"):
-        return False
-    price = game.get("price_cny")
-    has_price = price is not None and float(price) > 0
-    has_reviews = int(game.get("review_score") or 0) > 0 or int(game.get("total_reviews") or 0) > 0
-    return has_price or has_reviews
+def candidate_rows(conn, *, avoid: bool = False) -> list[dict]:
+    """All recommendable (or, with avoid=True, flagged) games. Snapshots hold a few hundred rows, so
+    filtering and ranking happen in engine.py, where every entry point shares the same rules."""
+    return [_decode(r) for r in conn.execute("SELECT * FROM games WHERE COALESCE(is_avoid, 0)=?", (1 if avoid else 0,))]
 
 
-def recommend_games(conn, *, horror="any", budget="any", players=None, mode="online", tag=None, limit=50):
-    sql = f"SELECT * FROM games WHERE is_avoid=0 AND {PLAYABLE_SQL}"
-    args = []
-    if horror == "mild":
-        sql += " AND (horror_level='mild' OR (horror_level='scary' AND (tags_json LIKE '%欢乐%' OR tags_json LIKE '%喜剧%')))"
-    elif horror in {"none", "scary"}:
-        sql += " AND horror_level=?"
-        args.append(horror)
-    if budget == "free_or_demo":
-        sql += " AND (is_free=1 OR has_demo=1)"
-    elif budget == "under_50":
-        # paid under 50, free games, or downloadable free demos (never unreleased no-demo games)
-        sql += " AND (is_free=1 OR (price_cny IS NOT NULL AND price_cny>0 AND price_cny<50) OR (has_demo=1 AND (price_cny IS NULL OR price_cny<=0)))"
-    elif budget == "any_paid":
-        sql += " AND is_free=0"
-    if players:
-        sql += " AND (max_players IS NULL OR max_players>=?)"
-        args.append(players)
-    if mode == "online":
-        sql += " AND online_coop=1"
-    elif mode == "local":
-        sql += " AND local_coop=1"
-    sql += (
-        " ORDER BY CASE WHEN curators_json LIKE '%Steam%' OR COALESCE(curator_count, 0) > 0 THEN 2"
-        " WHEN tags_json LIKE '%欢乐%' OR tags_json LIKE '%喜剧%' OR tags_json LIKE '%物理%' OR tags_json LIKE '%派对%' THEN 1 ELSE 0 END DESC,"
-        " review_score DESC, CAST(COALESCE(positive_pct, 0) / 5.0 AS INTEGER) DESC,"
-        " COALESCE(curator_count, 0) DESC, COALESCE(positive_pct, 0) DESC, COALESCE(potential_score, 0) DESC LIMIT ?"
-    )
-    args.append(max(limit * 4, 200) if tag else limit)
-    rows = [_decode(r) for r in conn.execute(sql, args)]
-    if tag:
-        rows = [r for r in rows if _matches_tag(r, tag)]
-    return rows[:limit]
+def recommend_games(conn, *, horror="any", budget="any", players=None, mode="online", tag=None, limit=50, session=None):
+    """Games matching the group's conditions, best 'tonight fit' first (see engine.fit)."""
+    criteria = engine.Criteria.build(horror=horror, budget=budget, players=players, mode=mode, tag=tag, session=session)
+    rows = [r for r in candidate_rows(conn) if engine.matches(r, criteria)]
+    return engine.rank(rows, criteria)[:limit]
 
 
 def recommend_potential_demos(
@@ -312,36 +289,23 @@ def recommend_potential_demos(
     limit: int = 10,
 ):
     """Return high-potential recent/indie playable Demos ranked by early traction & polish score."""
-    sql = (
-        f"SELECT * FROM games WHERE is_avoid=0 AND (has_demo=1 OR type='demo') AND {PLAYABLE_SQL}"
-        " AND COALESCE(potential_score, 0) >= ?"
+    criteria = engine.Criteria.build(horror=horror, players=players, mode=mode, tag=tag)
+    rows = [
+        r
+        for r in candidate_rows(conn)
+        if (r.get("has_demo") or str(r.get("type", "")).lower() == "demo")
+        and float(r.get("potential_score") or 0.0) >= float(min_score)
+        and (max_age_days is None or r.get("release_age_days") is None or int(r["release_age_days"]) <= int(max_age_days))
+        and engine.matches(r, criteria)
+    ]
+    rows.sort(
+        key=lambda r: (
+            -float(r.get("potential_score") or 0.0),
+            -int(r.get("current_players") or 0),
+            -int(r.get("followers") or 0),
+            -int(r.get("review_score") or 0),
+        )
     )
-    args: list = [float(min_score)]
-    if max_age_days is not None:
-        sql += " AND (release_age_days IS NULL OR release_age_days <= ?)"
-        args.append(int(max_age_days))
-    if horror == "mild":
-        sql += " AND (horror_level='mild' OR (horror_level='scary' AND (tags_json LIKE '%欢乐%' OR tags_json LIKE '%喜剧%')))"
-    elif horror in {"none", "scary"}:
-        sql += " AND horror_level=?"
-        args.append(horror)
-    if players:
-        sql += " AND (max_players IS NULL OR max_players>=?)"
-        args.append(int(players))
-    if mode == "online":
-        sql += " AND online_coop=1"
-    elif mode == "local":
-        sql += " AND local_coop=1"
-    sql += (
-        " ORDER BY COALESCE(potential_score, 0) DESC,"
-        " COALESCE(current_players, 0) DESC,"
-        " COALESCE(followers, 0) DESC,"
-        " review_score DESC LIMIT ?"
-    )
-    args.append(max(limit * 4, 100) if tag else limit)
-    rows = [_decode(r) for r in conn.execute(sql, args)]
-    if tag:
-        rows = [r for r in rows if _matches_tag(r, tag)]
     return rows[:limit]
 
 

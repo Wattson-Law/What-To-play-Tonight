@@ -94,6 +94,48 @@ class SteamClient:
             p["review_type"] = review_type
         return self._request(f"appreviews/{appid}", **p)
 
+    def community_reviews(self, appid: int, page: int = 1, language: str = "schinese") -> str | None:
+        """Most-helpful reviews from the Steam Community hub as HTML (10 per page).
+
+        Used when ``/appreviews/`` redirects (it now 302s anonymous clients to the store front).
+        Parse with :func:`coop_night_picker.extractor.parse_community_reviews`. Returns the HTML,
+        ``""`` when the hub has no reviews in that language, and ``None`` when the request failed.
+        """
+        page = max(1, int(page))
+        raw = self._direct_get(
+            f"https://steamcommunity.com/app/{int(appid)}/homecontent/",
+            params={
+                "userreviewsoffset": (page - 1) * 10,
+                "p": page,
+                "workshopitemspage": page,
+                "readytouseitemspage": page,
+                "mtxitemspage": page,
+                "itemspage": page,
+                "screenshotspage": page,
+                "videospage": page,
+                "artpage": page,
+                "allguidepage": page,
+                "webguidepage": page,
+                "integeratedguidepage": page,
+                "discussionspage": page,
+                "numperpage": 10,
+                "browsefilter": "toprated",
+                "l": language,
+                "appHubSubSection": 10,
+                "filterLanguage": language,
+                "searchText": "",
+                "maxInappropriateScore": 100,
+            },
+            cache_key=f"community_reviews:{int(appid)}:{page}:{language}:{time.strftime('%Y-%m-%d')}",
+            timeout=20.0,
+            follow_redirects=True,
+            min_spacing=1.5 if self.throttle > 0 else 0.0,
+            extra_retries=1,
+        )
+        if raw is None:
+            return None
+        return raw if isinstance(raw, str) and "apphub_Card" in raw else ""
+
     def tagdata(self, appid=None, lang="schinese"):
         return self._request(f"tagdata/populartags/{lang}")
 

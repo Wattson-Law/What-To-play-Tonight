@@ -68,6 +68,40 @@ HORROR_TAG_IDS = {1667, 1721, 3978}
 COOP_TAG_IDS = {1685, 3843, 3841, 4508, 7368}
 QUIRKY_TAG_IDS = {4136, 1719, 3968, 7178, 5711}
 
+# Machine discovery feeds (FRIENDSLOP_FEEDS below) are all named "Steam…·…".
+# Human curators never are, so the prefix tells the two kinds of endorsement apart
+# in snapshots built before feeds got their own `feeds_json` column.
+FEED_NAME_PREFIX = "Steam"
+
+# Store tag names (as stored in games.tags_json) used by the ranking engine.
+QUIRKY_TAG_NAMES = {"欢乐", "喜剧", "物理", "派对游戏", "社交聚会游戏", "社交聚会", "黑色幽默"}
+COOP_CORE_TAGS = {"合作", "在线合作", "本地合作", "合作战役"}
+PVP_TAGS = {"玩家对战", "玩家对战环境", "竞技", "大逃杀", "格斗", "英雄射击", "电子竞技"}
+SHORT_SESSION_TAGS = {"派对游戏", "社交聚会游戏", "社交聚会", "休闲", "街机", "体育", "竞速", "欢乐", "喜剧", "物理", "平台游戏"}
+LONG_SESSION_TAGS = {
+    "生存",
+    "开放世界",
+    "沙盒",
+    "制作",
+    "基地建设",
+    "开放世界生存制作",
+    "角色扮演",
+    "动作角色扮演",
+    "刷宝",
+    "策略",
+    "即时战略",
+    "回合制策略",
+    "大战略",
+    "4X",
+    "自动化",
+    "管理",
+    "殖民地模拟",
+    "大型多人在线",
+}
+
+# Player-review dimensions (REVIEW_KEYWORDS keys) shown to people as avoid reasons.
+AVOID_DIMENSION_ZH = {"network": "掉线/网络问题", "dealbreaker": "劝退槽点"}
+
 NEGATIVE_CURATOR_PATTERNS = r"阉割|赶工|不耐玩|不推荐|快逃|别买|坐牢|半成品|差评|失望|敷衍|粗制滥造|骗钱"
 
 # Automated zero-human-intervention discovery feeds for quirky/funny/physics co-op games & demos

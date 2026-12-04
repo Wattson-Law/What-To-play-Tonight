@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
-import os
+import math
 import re
 import sys
 import time
@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
+from coop_night_picker import llm
 from coop_night_picker.constants import (
     CATEGORY_ZH,
     CURATOR_SOURCES,
@@ -27,9 +28,11 @@ from coop_night_picker.db import (
     is_playable_game,
     prune_demo_metrics,
     record_demo_metric,
+    set_snapshot_meta,
     upsert_game,
 )
 from coop_night_picker.extractor import (
+    REVIEW_URL_RE,
     build_avoid_reasons,
     compute_potential_score,
     derive_review_summary,
@@ -37,6 +40,7 @@ from coop_night_picker.extractor import (
     infer_max_players,
     parse_appdetails,
     parse_appreviews,
+    parse_community_reviews,
     parse_curator_recommendations,
     parse_release_age_days,
     parse_search_html,
@@ -49,58 +53,98 @@ def _has_cjk(text: str | None) -> bool:
     return bool(text) and any("\u4e00" <= ch <= "\u9fff" for ch in str(text))
 
 
-def translate_english_descriptions(items: list[tuple[int, str, str]], max_items: int = 25) -> dict[int, str]:
-    """Batch-generate crisp 1-sentence Chinese gameplay summaries for English-only Steam descriptions."""
+TRANSLATE_BATCH = 8
+_TRANSLATE_PROMPT = (
+    "你是Steam联机游戏编辑。请把下面每款英文游戏简介总结成一句简洁自然的简体中文核心玩法安利"
+    "（20~42字，不要剧透、不要加引号、保留核心玩法与联机亮点）。"
+    "严格输出JSON对象，键为字符串appid，值为中文一句话简介，不要输出任何额外解释或代码块。"
+)
+
+
+def translate_english_descriptions(items: list[tuple[int, str, str]], max_items: int = 40) -> dict[int, str]:
+    """One-sentence Chinese summaries for English-only Steam descriptions, in small LLM batches.
+
+    A single 25-item request used to hit the reply token cap and come back as truncated,
+    unparseable JSON, so every row stayed untranslated. Batches of 8 stay well inside the
+    cap. Failures are printed (visible in the Actions log), never raised.
+    """
     if not items:
         return {}
-    api_key = (os.getenv("LLM_API_KEY") or os.getenv("GITHUB_TOKEN") or "").strip()
-    if not api_key:
+    if llm.config() is None:
+        print(f"zh summaries: skipped {len(items)} (no LLM credentials)", flush=True)
         return {}
-    try:
-        import httpx
-    except ImportError:
-        return {}
+    todo = items[: max(1, int(max_items))]
+    out: dict[int, str] = {}
+    failures: list[str] = []
+    for start in range(0, len(todo), TRANSLATE_BATCH):
+        chunk = todo[start : start + TRANSLATE_BATCH]
+        wanted = {int(aid) for aid, _, _ in chunk}
+        payload = [{"appid": int(aid), "name": name, "desc": desc[:260]} for aid, name, desc in chunk]
+        parsed = llm.chat_json(
+            _TRANSLATE_PROMPT,
+            json.dumps(payload, ensure_ascii=False),
+            max_tokens=900,
+            timeout=45.0,
+            temperature=0.2,
+        )
+        if not isinstance(parsed, dict):
+            failures.append(llm.last_error or "reply was not a JSON object")
+            continue
+        for key, value in parsed.items():
+            if str(key).isdigit() and int(key) in wanted and isinstance(value, str) and value.strip():
+                out[int(key)] = " ".join(value.split()).strip()[:80]
+    note = f"; failures: {failures[:2]}" if failures else ""
+    print(f"zh summaries: {len(out)}/{len(todo)} translated{note}", flush=True)
+    return out
 
-    base_url = (os.getenv("LLM_BASE_URL") or "https://models.github.ai/inference").rstrip("/")
-    default_model = "openai/gpt-4o-mini" if "models.github.ai" in base_url else "gpt-4o-mini"
-    model = os.getenv("LLM_MODEL") or default_model
-    batch = items[: max(1, int(max_items))]
-    payload_lines = [{"appid": int(aid), "name": name, "desc": desc[:260]} for aid, name, desc in batch]
-    prompt = (
-        "你是Steam联机游戏编辑。请把下面每款英文游戏简介总结成一句简洁自然的简体中文核心玩法安利（20~42字，不要剧透、不要加引号、保留核心玩法与联机亮点）。"
-        "严格输出JSON对象，键为字符串appid，值为中文一句话简介，不要输出任何额外解释或代码块。"
-    )
-    try:
-        with httpx.Client(timeout=30.0) as hc:
-            resp = hc.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": prompt},
-                        {"role": "user", "content": json.dumps(payload_lines, ensure_ascii=False)},
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 1400,
-                },
-            )
-            if resp.status_code != 200:
-                return {}
-            content = resp.json()["choices"][0]["message"]["content"].strip()
-            m = re.search(r"\{.*\}", content, re.S)
-            if not m:
-                return {}
-            parsed = json.loads(m.group(0))
-            if not isinstance(parsed, dict):
-                return {}
-            out: dict[int, str] = {}
-            for k, v in parsed.items():
-                if str(k).isdigit() and isinstance(v, str) and v.strip():
-                    out[int(k)] = " ".join(v.split()).strip()[:80]
-            return out
-    except Exception:
-        return {}
+
+_PRIORITY_DIMENSIONS = {True: {"coop_quality"}, False: {"network", "dealbreaker"}}
+# A sentence from a thumbs-up review that is really a complaint ("缺少匹配…", "可惜没人玩") is a poor
+# "reason to play"; it loses to any sentence that is not. ("但是/不过" are left out: in praise they
+# usually introduce the good part.)
+_COMPLAINT_RE = re.compile(
+    r"缺少|缺乏|可惜|遗憾|退款|垃圾|失望|无聊|太贵|太短|闪退|卡顿|掉线|延迟|优化差|劝退|没人玩|找不到人|难找到人|bug",
+    re.I,
+)
+# Quotes are shown verbatim in group chats, so sentences with swearing are never picked.
+_PROFANITY_RE = re.compile(
+    r"草拟|操你|尼玛|你妈|他妈|妈的|傻逼|煞笔|沙比|勾巴|鸡巴|狗日|日你|(?<![a-z])(?:sb|cnm|nmsl)(?![a-z])",
+    re.I,
+)
+
+
+def _quote_key(quote: dict, voted_up: bool) -> tuple:
+    dims = set(quote.get("dimensions_json") or [])
+    on_message = not (voted_up and _COMPLAINT_RE.search(quote["quote_text"]))
+    weight = len(dims) * math.log(int(quote.get("votes_helpful") or 0) + 2)
+    return (on_message, bool(dims & _PRIORITY_DIMENSIONS[voted_up]), weight)
+
+
+def select_player_quotes(reviews: list[dict], voted_up: bool, cap: int, appid: int) -> list[dict]:
+    """The best sentence of each review, then the strongest ``cap`` across all reviews.
+
+    One long review can no longer fill every slot. Within a thumbs-up review, complaints rank
+    last; then sentences about playing together (for thumbs-down reviews: network trouble and
+    deal-breakers) rank first, then dimension count times log(helpful votes). Only real review
+    permalinks (/profiles/ or /id/) are kept, and every quote is a verbatim substring of its review.
+    """
+    ranked = []
+    seen: set[str] = set()
+    for review in reviews:
+        candidates = [
+            q
+            for q in extract_quotes(review, voted_up, 3, appid=appid)
+            if q["quote_text"] not in seen
+            and REVIEW_URL_RE.match(str(q.get("review_url") or ""))
+            and not _PROFANITY_RE.search(q["quote_text"])
+        ]
+        if not candidates:
+            continue
+        best = max(candidates, key=lambda q: _quote_key(q, voted_up))
+        seen.add(best["quote_text"])
+        ranked.append((_quote_key(best, voted_up), best))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [quote for _, quote in ranked[:cap]]
 
 
 def _items(raw):
@@ -136,6 +180,11 @@ def main(argv=None):
     wishlist_ids: set[int] = set()
     root = Path(args.offline_fixture) if args.offline_fixture else None
     client = SteamClient()
+    # Test doubles and older clients may not have the community-hub fallback.
+    community_fetch = getattr(client, "community_reviews", None)
+    feed_names = {feed["name"] for feed in FRIENDSLOP_FEEDS}
+    review_sources = {"appreviews": 0, "community": 0, "fixture": 0, "none": 0}
+    built_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
 
     def _register_curator_items(items: list[dict]):
         for item in items:
@@ -288,6 +337,8 @@ def main(argv=None):
     processed_ids: set[int] = set()
     consecutive_review_failures = 0
     appreviews_disabled = False
+    community_failures = 0
+    community_disabled = False
 
     def fixture(appid, kind):
         if not root:
@@ -304,7 +355,7 @@ def main(argv=None):
         return None
 
     def _enrich_and_persist(appid: int, seed: dict, *, is_radar_slice: bool = False) -> bool:
-        nonlocal consecutive_review_failures, appreviews_disabled
+        nonlocal consecutive_review_failures, appreviews_disabled, community_failures, community_disabled
         if appid in processed_ids or appid in kept_linked_ids:
             return False
         processed_ids.add(appid)
@@ -421,8 +472,11 @@ def main(argv=None):
             else:
                 if ce["curator_name"] not in neg_curators:
                     neg_curators.append(ce["curator_name"])
-        game["curator_count"] = len(pos_curators)
-        game["curators_json"] = pos_curators
+        # Automated store feeds are discovery signals, not people: keep them apart from human curators.
+        human_pos_curators = [c for c in pos_curators if c not in feed_names and not str(c).startswith("Steam")]
+        game["curator_count"] = len(human_pos_curators)
+        game["curators_json"] = human_pos_curators
+        game["feeds_json"] = [c for c in pos_curators if c not in human_pos_curators]
 
         summary = derive_review_summary(page["review_props"])
         global_summary = summary.get("global", {})
@@ -551,6 +605,42 @@ def main(argv=None):
                 all_reviews = _review_payload(all_raw)["reviews"] if all_raw else []
                 positive_reviews = [review for review in all_reviews if review.get("voted_up")]
                 negative_reviews = [review for review in all_reviews if not review.get("voted_up")]
+            review_source = "none"
+            if positive_reviews or negative_reviews:
+                review_source = "fixture" if root else "appreviews"
+            elif (
+                not root
+                and community_fetch is not None
+                and not community_disabled
+                and int(game.get("total_reviews") or 0) > 0
+            ):
+                # /appreviews/ now redirects anonymous clients; the community hub serves the same reviews as HTML.
+                # Mixed/negative titles get a second page so the avoid list has real complaints to quote.
+                pages = 2 if 1 <= int(game.get("review_score") or 0) <= 6 else 1
+                community: list[dict] = []
+                seen_urls: set[str] = set()
+                for page_no in range(1, pages + 1):
+                    html_page = community_fetch(appid, page_no)
+                    if html_page is None:
+                        # Request failed (not merely "no reviews"): stop early if Steam is blocking us,
+                        # so a blocked hub cannot stretch the build past the job timeout.
+                        community_failures += 1
+                        if community_failures >= 5:
+                            community_disabled = True
+                            print("community reviews unavailable (5 consecutive failures); skipping the rest", flush=True)
+                        break
+                    community_failures = 0
+                    if not html_page:
+                        break
+                    for review in parse_community_reviews(html_page, appid):
+                        if review["review_url"] not in seen_urls:
+                            seen_urls.add(review["review_url"])
+                            community.append(review)
+                positive_reviews = [review for review in community if review.get("voted_up")]
+                negative_reviews = [review for review in community if not review.get("voted_up")]
+                if community:
+                    review_source = "community"
+            review_sources[review_source] += 1
 
         avoid_reasons = build_avoid_reasons(negative_reviews)
         for nc in neg_curators:
@@ -580,7 +670,6 @@ def main(argv=None):
                 for dimension in quote["dimensions_json"]
             )
         )
-        human_pos_curators = [c for c in pos_curators if not str(c).startswith("Steam")]
         game["is_avoid"] = int(
             (1 <= score <= 5)
             or schinese_gap
@@ -589,6 +678,7 @@ def main(argv=None):
             or (len(neg_curators) > 0 and len(neg_curators) >= len(human_pos_curators) and not (all_tag_ids & QUIRKY_TAG_IDS))
         )
 
+        game["updated_at"] = built_at
         kept_ids.append(appid)
         kept_linked_ids.update(linked_ids)
         if not args.dry_run:
@@ -625,13 +715,9 @@ def main(argv=None):
                     },
                 )
             for review_group, voted_up, cap in ((positive_reviews, True, 3), (negative_reviews, False, 2)):
-                quotes = []
-                for review in review_group:
-                    quotes.extend(extract_quotes(review, voted_up, 99, appid=appid))
-                for quote in quotes[:cap]:
-                    if quote.get("review_url", "").startswith("https://steamcommunity.com/profiles/"):
-                        quote["appid"] = appid
-                        insert_quote(conn, quote)
+                for quote in select_player_quotes(review_group, voted_up, cap, appid):
+                    quote["appid"] = appid
+                    insert_quote(conn, quote)
         return True
 
     for appid, seed in main_pool:
@@ -656,7 +742,7 @@ def main(argv=None):
         kept_set = set(kept_ids)
         to_translate = [item for item in pending_translations if item[0] in kept_set]
         if to_translate and not root:
-            translated = translate_english_descriptions(to_translate, max_items=25)
+            translated = translate_english_descriptions(to_translate, max_items=40)
             for aid, zh_desc in translated.items():
                 conn.execute("UPDATE games SET short_desc_zh=? WHERE appid=?", (zh_desc, int(aid)))
         placeholders = ",".join("?" for _ in kept_ids)
@@ -664,6 +750,26 @@ def main(argv=None):
         conn.execute(f"DELETE FROM games WHERE appid NOT IN ({placeholders})", kept_ids)
         prune_demo_metrics(conn, keep_dates=14)
         conn.commit()
+        quote_total, curator_quotes = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN recommendation_id LIKE 'curator-%' THEN 1 ELSE 0 END), 0) FROM game_quotes"
+        ).fetchone()
+        zh_count = conn.execute("SELECT COUNT(*) FROM games WHERE COALESCE(short_desc_zh, '') <> ''").fetchone()[0]
+        sources_used = [k for k in ("appreviews", "community", "fixture") if review_sources[k]]
+        set_snapshot_meta(
+            conn,
+            built_at=built_at,
+            games=len(kept_ids),
+            quotes=quote_total,
+            player_quotes=quote_total - curator_quotes,
+            curator_quotes=curator_quotes,
+            review_source="+".join(sources_used) or "none",
+            zh_summaries=zh_count,
+        )
+        print(
+            f"reviews by source {review_sources}; quotes player={quote_total - curator_quotes} "
+            f"curator={curator_quotes}; zh summaries={zh_count}",
+            flush=True,
+        )
 
     processed = len(kept_ids)
     conn.close()
