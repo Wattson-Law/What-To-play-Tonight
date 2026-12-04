@@ -99,6 +99,10 @@ jobs:
           KOOK_MAX_MESSAGE_AGE_SECONDS: "900"
           # Answer @mentions sent during the hand-over gap between two runs.
           KOOK_CATCHUP_SECONDS: "600"
+          # Group vote card (README §四). Unset repository variables keep the defaults:
+          # a 180 s window that closes early once as many people voted as the request named.
+          KOOK_VOTE_SECONDS: ${{ vars.KOOK_VOTE_SECONDS }}
+          KOOK_VOTE_QUORUM: ${{ vars.KOOK_VOTE_QUORUM }}
         run: python scripts/run_kook_bot.py
       - name: Hand over to the next run
         # Only after a clean finish: a bot that fails at startup (e.g. a bad token) must not
