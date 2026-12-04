@@ -3,6 +3,9 @@
 KOOK renders a Markdown subset: no ``#`` headings, but ``**bold**``, ``> quote``
 lines, inline code and links work. The bot splits replies longer than ~1800
 characters, so every block here stays compact.
+
+The group-vote card at the end is a KOOK CardMessage (JSON, sent as message type 10),
+built to https://developer.kookapp.cn/doc/cardmessage.
 """
 from __future__ import annotations
 
@@ -334,3 +337,106 @@ def game_card_markdown(card: dict) -> str:
         lines.append(f"> 👎 {truncate(negatives[0].get('quote_text'), 90)}")
     lines.append(f"🔗 [Steam 商店页](https://store.steampowered.com/app/{card['appid']}/)")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- KOOK group vote card
+#
+# CardMessage limits that matter here: a header holds plain text of at most 100 characters;
+# a section's accessory button must sit on the right; a button with click "return-val" makes
+# KOOK send the bot a message_btn_click event carrying the button's string value.
+
+VOTE_VALUE_PREFIX = "vote"
+_HEADER_LIMIT = 99  # truncate() may append "…", and a header allows 100 characters
+
+
+def encode_vote_value(vote_id: str, appid: int) -> str:
+    """The button value KOOK echoes back on click: ``vote:<vote_id>:<appid>``."""
+    return f"{VOTE_VALUE_PREFIX}:{vote_id}:{int(appid)}"
+
+
+def decode_vote_value(value) -> tuple[str, int] | None:
+    """``(vote_id, appid)`` from a button value, or None when it is not one of our vote buttons."""
+    parts = str(value or "").split(":")
+    if len(parts) != 3 or parts[0] != VOTE_VALUE_PREFIX or not parts[1] or not parts[2].isdigit():
+        return None
+    return parts[1], int(parts[2])
+
+
+def _vote_game_title(game: dict) -> str:
+    return fmt_title(game.get("name") or f"AppID {game.get('appid')}")
+
+
+def _header(text: str) -> dict:
+    return {"type": "header", "text": {"type": "plain-text", "content": truncate(text, _HEADER_LIMIT)}}
+
+
+def _context(text: str) -> dict:
+    return {"type": "context", "elements": [{"type": "kmarkdown", "content": text}]}
+
+
+def vote_card(vote_id: str, candidates: list[dict], *, closes_at: float, quorum: int) -> list[dict]:
+    """Open vote: one return-val button per game, numbered like the recommendation list above it."""
+    deadline = datetime.datetime.fromtimestamp(closes_at, _BEIJING).strftime("%H:%M")
+    modules = [
+        _header("🗳️ 今晚玩哪个？点按钮投票"),
+        _context(f"每人一票，点别的可以改票 · {deadline} 截止，{quorum} 人投完提前开奖"),
+        {"type": "divider"},
+    ]
+    for i, game in enumerate(candidates, 1):
+        modules.append(
+            {
+                "type": "section",
+                "mode": "right",
+                "text": {"type": "kmarkdown", "content": f"**{i}. {_vote_game_title(game)}**"},
+                "accessory": {
+                    "type": "button",
+                    "theme": "primary",
+                    "click": "return-val",
+                    "value": encode_vote_value(vote_id, game["appid"]),
+                    "text": {"type": "plain-text", "content": "投这个"},
+                },
+            }
+        )
+    return [{"type": "card", "theme": "info", "size": "lg", "modules": modules}]
+
+
+def vote_closed_card(
+    candidates: list[dict],
+    counts: list[int],
+    *,
+    winner_index: int | None,
+    voters: int,
+    reason: str,
+    tie: bool = False,
+) -> list[dict]:
+    """The same card once the vote is over: buttons gone, votes per game, the winner marked."""
+    if reason == "superseded":
+        title = "🗳️ 换了一批，这轮投票作废"
+    elif winner_index is None:
+        title = "🗳️ 投票结束 · 没人投票"
+    else:
+        title = f"🗳️ 投票结束 · {_vote_game_title(candidates[winner_index])} 胜出"
+    modules = [_header(title), {"type": "divider"}]
+    for i, (game, count) in enumerate(zip(candidates, counts), 1):
+        crown = "🏆 " if winner_index == i - 1 else ""
+        modules.append(
+            {"type": "section", "text": {"type": "kmarkdown", "content": f"{crown}**{i}. {_vote_game_title(game)}** · {count} 票"}}
+        )
+    note = f"共 {voters} 人投票"
+    if winner_index is not None:
+        note += "，平票按推荐顺序取靠前的" if tie else ""
+        note += " · 已记为本群「选中」"
+    modules.append(_context(note))
+    theme = "success" if winner_index is not None else "secondary"
+    return [{"type": "card", "theme": theme, "size": "lg", "modules": modules}]
+
+
+def vote_result_markdown(game: dict, votes: int, voters: int, *, tie: bool = False) -> str:
+    """Channel announcement for a vote that produced a winner."""
+    head = f"🎉 **投票结果：{_vote_game_title(game)} 胜出**（{votes} 票 / {voters} 人投票）"
+    if tie:
+        head += "，平票按推荐顺序取靠前的"
+    return (
+        f"{head}\n"
+        f"已记为本群「选中」，不影响以后的推荐。玩完了发 `玩过 {game['appid']}`，以后就不再推它。"
+    )
