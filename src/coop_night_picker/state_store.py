@@ -142,6 +142,7 @@ class GitHubStateStore:
         self.transport = transport
         self._sha: str | None = None
         self._lock = threading.Lock()
+        self.last_error: str = ""
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -187,6 +188,7 @@ class GitHubStateStore:
             if r.status_code == 200:
                 return True
             if r.status_code != 404:
+                self.last_error = f"read ref HTTP {r.status_code}: {r.text[:200]}"
                 return False
             # Bootstrap a clean orphan branch containing initial empty state
             init_content = json.dumps({"version": 2, "scopes": {}}, ensure_ascii=False, indent=2) + "\n"
@@ -195,6 +197,7 @@ class GitHubStateStore:
                 json={"content": init_content, "encoding": "utf-8"},
             )
             if blob_r.status_code not in {200, 201}:
+                self.last_error = f"create blob HTTP {blob_r.status_code}: {blob_r.text[:200]}"
                 return False
             blob_sha = blob_r.json().get("sha")
             tree_r = client.post(
@@ -202,6 +205,7 @@ class GitHubStateStore:
                 json={"tree": [{"path": self.path, "mode": "100644", "type": "blob", "sha": blob_sha}]},
             )
             if tree_r.status_code not in {200, 201}:
+                self.last_error = f"create tree HTTP {tree_r.status_code}: {tree_r.text[:200]}"
                 return False
             tree_sha = tree_r.json().get("sha")
             commit_r = client.post(
@@ -209,6 +213,7 @@ class GitHubStateStore:
                 json={"message": "chore(state): initialize bot-state branch", "tree": tree_sha, "parents": []},
             )
             if commit_r.status_code not in {200, 201}:
+                self.last_error = f"create commit HTTP {commit_r.status_code}: {commit_r.text[:200]}"
                 return False
             commit_sha = commit_r.json().get("sha")
             ref_r = client.post(
@@ -218,12 +223,17 @@ class GitHubStateStore:
             if ref_r.status_code in {200, 201}:
                 self._sha = blob_sha
                 return True
-            return ref_r.status_code == 422
-        except Exception:
+            if ref_r.status_code == 422:
+                return True  # another runner created the branch first
+            self.last_error = f"create ref HTTP {ref_r.status_code}: {ref_r.text[:200]}"
+            return False
+        except Exception as exc:
+            self.last_error = f"ensure branch: {type(exc).__name__}: {exc}"
             return False
 
     def push(self, state: dict[str, Any], message: str = "chore(state): sync play log") -> bool:
         if not self.repo or not self.token:
+            self.last_error = "no repo or token configured"
             return False
         with self._lock:
             with self._client() as client:
@@ -247,13 +257,16 @@ class GitHubStateStore:
                         req_body["sha"] = self._sha
                     try:
                         resp = client.put(self._api(f"contents/{self.path}"), json=req_body)
-                    except Exception:
+                    except Exception as exc:
+                        self.last_error = f"PUT contents: {type(exc).__name__}: {exc}"
                         return False
                     if resp.status_code in {200, 201}:
                         new_sha = ((resp.json() or {}).get("content") or {}).get("sha")
                         if new_sha:
                             self._sha = new_sha
+                        self.last_error = ""
                         return True
+                    self.last_error = f"PUT contents HTTP {resp.status_code}: {resp.text[:200]}"
                     if resp.status_code in {409, 422} and attempt == 0:
                         remote = self._pull_unlocked(client)
                         if remote is not None:

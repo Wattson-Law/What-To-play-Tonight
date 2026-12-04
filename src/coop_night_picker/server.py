@@ -1,4 +1,9 @@
-"""FastMCP server for the co-op game picker (cloud snapshot + live curator fallback)."""
+"""FastMCP server for the co-op game picker (cloud snapshot + live curator fallback).
+
+The tool functions are plain Python too: the KOOK bot calls them directly.
+Filtering and ranking live in engine.py and KMarkdown output in render.py, so
+the MCP tools and the bot always agree.
+"""
 from __future__ import annotations
 
 import json
@@ -10,8 +15,8 @@ import urllib.request
 from pathlib import Path
 from typing import Literal, Optional
 
-from . import db, extractor, state_store
-from .constants import CURATOR_SOURCES, HORROR_TAG_IDS, REVIEW_TIERS
+from . import db, engine, extractor, render, state_store
+from .constants import CURATOR_SOURCES, REVIEW_TIERS
 from .steam_client import SteamClient
 
 try:
@@ -38,6 +43,19 @@ if FastMCP is not None:
     mcp = FastMCP("今晚玩什么 (coop-night-picker)")
 else:
     mcp = None
+
+# Kept for callers that imported the old private helpers.
+_HORROR_ZH, _BUDGET_ZH, _MODE_ZH = render.HORROR_ZH, render.BUDGET_ZH, render.MODE_ZH
+_fmt_title = render.fmt_title
+_compact_url = render.compact_url
+_truncate = render.truncate
+_markdown = render.recommendation_markdown
+_demo_radar_markdown = render.demo_radar_markdown
+_dedupe_demo_pairs = engine.dedupe_pairs
+_select_display_items = engine.pick_display
+
+
+# --------------------------------------------------------------------------- play log
 
 
 def _load_log(path: Path | None = None) -> dict:
@@ -92,9 +110,13 @@ def _save_log(log: dict, path: Path | None = None, *, sync_cloud: bool = True) -
         store = state_store.get_default_cloud_store()
         if store is not None:
             try:
-                store.push(norm)
-            except Exception:
-                pass
+                ok = store.push(norm)
+            except Exception as exc:  # never let cloud sync break a reply
+                ok = False
+                store.last_error = f"{type(exc).__name__}: {exc}"
+            if not ok:
+                # Visible in the Actions log, so a broken bot-state sync no longer fails silently.
+                print(f"Cloud play-log sync failed: {getattr(store, 'last_error', '') or 'unknown error'}", flush=True)
 
 
 def sync_cloud_user_log() -> bool:
@@ -109,6 +131,9 @@ def sync_cloud_user_log() -> bool:
     merged = state_store.merge_state_payloads(remote, local)
     _save_log(merged, sync_cloud=False)
     return True
+
+
+# --------------------------------------------------------------------------- snapshot access
 
 
 def _download_cloud_snapshot(target_path: Path | None = None, *, use_etag: bool = False) -> bool:
@@ -139,10 +164,8 @@ def _download_cloud_snapshot(target_path: Path | None = None, *, use_etag: bool 
                 if etag:
                     _CLOUD_ETAG = etag
                 return True
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            return False
-        return False
+    except urllib.error.HTTPError:
+        return False  # 304 Not Modified lands here too
     except Exception:
         return False
     return False
@@ -185,6 +208,14 @@ def _open_snapshot():
     return None
 
 
+def _snapshot_info(conn) -> dict:
+    meta = db.get_snapshot_meta(conn)
+    return {k: meta[k] for k in ("built_at", "review_source", "player_quotes", "games") if k in meta}
+
+
+# --------------------------------------------------------------------------- shaping results
+
+
 def _question_list(horror, budget, players, session_duration=None):
     questions = []
     if horror is None:
@@ -206,30 +237,35 @@ def _question_list(horror, budget, players, session_duration=None):
     if players is None:
         questions.append({"param": "players", "question": "今晚大概几个人一起玩？（比如 2 人、4 人）", "options": ["2人", "3-4人", "5人以上"]})
     if session_duration is None:
-        questions.append({"param": "session_duration", "question": "今晚准备玩多久？", "options": ["短局（30-60分钟）", "一两个小时", "不限时"]})
+        questions.append(
+            {
+                "param": "session_duration",
+                "question": "今晚准备玩多久？",
+                "options": ["短局（30-60分钟）(short)", "一两个小时 (medium)", "不限时/通宵 (long)"],
+            }
+        )
     return questions
 
 
-def _filtered(conn, horror, budget, players, mode, excluded, tag=None):
-    rows = db.recommend_games(conn, horror=horror, budget=budget, players=players, mode=mode, tag=tag, limit=10000)
-    return [r for r in rows if int(r.get("appid", 0)) not in excluded]
+def _quote_rank(quote: dict, positive: bool) -> tuple[int, int]:
+    """Prefer player sentences about the co-op experience (or, for avoid evidence, about network/dealbreakers),
+    then curator blurbs, then other player sentences; ties broken by helpful votes."""
+    dims = set(engine.as_list(quote.get("dimensions_json")))
+    curator = render.is_curator_quote(quote)
+    wanted = {"coop_quality"} if positive else {"network", "dealbreaker"}
+    tier = 3 if (not curator and dims & wanted) else (2 if curator else 1)
+    return tier, int(quote.get("votes_helpful") or 0)
+
+
+def _pick_quotes(rows: list[dict], *, positive: bool, limit: int) -> list[dict]:
+    pool = [q for q in rows if bool(q.get("voted_up")) == positive and str(q.get("quote_text") or "").strip()]
+    pool.sort(key=lambda q: _quote_rank(q, positive), reverse=True)
+    return pool[: max(0, limit)]
 
 
 def _format_game(game, conn=None):
     score = int(game.get("review_score") or 0)
     tier = REVIEW_TIERS.get(score, REVIEW_TIERS[0])
-    curators = game.get("curators_json") or []
-    if isinstance(curators, str):
-        try:
-            curators = json.loads(curators)
-        except Exception:
-            curators = [curators]
-    tags = game.get("tags_json") or []
-    if isinstance(tags, str):
-        try:
-            tags = json.loads(tags)
-        except Exception:
-            tags = [tags]
     formatted = {
         "appid": int(game["appid"]),
         "name": game.get("name", ""),
@@ -247,12 +283,16 @@ def _format_game(game, conn=None):
         "max_players": game.get("max_players"),
         "online_coop": bool(game.get("online_coop", True)),
         "local_coop": bool(game.get("local_coop")),
+        "remote_play": bool(game.get("remote_play")),
         "short_desc": game.get("short_desc") or "",
         "short_desc_zh": game.get("short_desc_zh") or "",
-        "tags": tags,
-        "curator_count": int(game.get("curator_count") or len(curators)),
-        "curators": curators,
-        "avoid_reasons": game.get("avoid_reasons_json") or game.get("avoid_reasons") or [],
+        "tags": engine.tags_of(game),
+        "curator_count": engine.human_curator_count(game),
+        "curators": engine.human_curators(game),
+        "feeds": engine.feed_hits(game),
+        "fit_score": game.get("fit_score"),
+        "fit_reasons": list(game.get("fit_reasons") or []),
+        "avoid_reasons": engine.as_list(game.get("avoid_reasons_json") or game.get("avoid_reasons")),
         "release_date": game.get("release_date") or "",
         "release_age_days": game.get("release_age_days"),
         "current_players": int(game.get("current_players") or 0),
@@ -270,199 +310,57 @@ def _format_game(game, conn=None):
     }
     if conn is not None:
         try:
-            qs = conn.execute(
-                "SELECT * FROM game_quotes WHERE appid=? AND voted_up=1 ORDER BY votes_helpful DESC LIMIT 2",
-                (game["appid"],),
-            ).fetchall()
-            formatted["quotes"] = [db._decode(q) for q in qs]
-            qs = conn.execute(
-                "SELECT * FROM game_quotes WHERE appid=? AND voted_up=0 ORDER BY votes_helpful DESC LIMIT 1",
-                (game["appid"],),
-            ).fetchall()
-            formatted["negative_quotes"] = [db._decode(q) for q in qs]
+            rows = db.get_quotes(conn, int(game["appid"]))
         except Exception:
-            formatted["quotes"] = []
+            rows = []
+        formatted["quotes"] = _pick_quotes(rows, positive=True, limit=2)
+        formatted["negative_quotes"] = _pick_quotes(rows, positive=False, limit=1)
     else:
         formatted["quotes"] = game.get("quotes", [])
         formatted["negative_quotes"] = game.get("negative_quotes", [])
     return formatted
 
 
-_HORROR_ZH = {"none": "不恐怖", "mild": "微恐", "scary": "恐怖", "any": "不限恐怖"}
-_BUDGET_ZH = {"free_or_demo": "免费/Demo", "under_50": "50元以内", "any_paid": "付费买断", "any": "不限预算"}
-_MODE_ZH = {"online": "在线合作", "local": "本地同屏", "any": "在线/本地"}
+def _recommendation_payload(groups, avoid, criteria, *, horror, budget, players, mode, tag, session_duration, source, extra_meta, snapshot):
+    displayed = [g for _, g in engine.pick_display(groups)]
+    return {
+        "status": "ok",
+        "groups": groups,
+        "recommended": displayed,
+        "avoid_list": avoid,
+        "query": {
+            "horror": horror,
+            "budget": budget,
+            "players": players,
+            "mode": mode,
+            "session_duration": session_duration,
+            "tag": tag,
+        },
+        "meta": {
+            "source": source,
+            "count": sum(map(len, groups.values())),
+            "session_duration": criteria.session,
+            "session_duration_applied": criteria.session is not None,
+            "ranking": "tonight_fit",
+            "snapshot": snapshot,
+            **extra_meta,
+        },
+        "markdown_preview": render.recommendation_markdown(
+            groups,
+            avoid,
+            players,
+            horror,
+            budget,
+            mode,
+            tag=tag,
+            session=criteria.session,
+            snapshot_built_at=snapshot.get("built_at"),
+        ),
+    }
 
 
-def _fmt_title(name: str) -> str:
-    n = str(name or "").strip()
-    return n if (n.startswith("《") and "》" in n) else f"《{n}》"
-
-
-def _compact_url(url: str) -> str:
-    # Strip verbose Steam snr tracking tokens so KMarkdown replies stay compact (fit in 1 KOOK message)
-    u = str(url or "").strip()
-    if "snr=" in u and "store.steampowered.com/app/" in u:
-        import re as _re
-        u = _re.sub(r"([?&])snr=[^&]+&?", r"\1", u).rstrip("?&")
-    return u
-
-
-def _truncate(text: str | None, limit: int) -> str:
-    clean = " ".join(str(text or "").split())
-    if len(clean) <= limit:
-        return clean
-    cut = clean[:limit].rstrip(" ，,。.;；:：-")
-    # Avoid chopping the middle of an ASCII word
-    if cut and cut[-1].isascii() and cut[-1].isalnum() and len(clean) > len(cut) and clean[len(cut)].isascii() and clean[len(cut)].isalnum():
-        space = cut.rfind(" ")
-        if space >= limit // 2:
-            cut = cut[:space]
-    return cut.rstrip(" ，,。.;；:：-") + "…"
-
-
-def _dedupe_demo_pairs(rows: list[dict]) -> list[dict]:
-    """Collapse Demo + Fullgame duplicates referring to the same title."""
-    seen: set[int] = set()
-    out: list[dict] = []
-    for row in rows:
-        aid = int(row.get("appid") or 0)
-        linked = {aid}
-        if row.get("demo_appid"):
-            linked.add(int(row["demo_appid"]))
-        if row.get("fullgame_appid"):
-            linked.add(int(row["fullgame_appid"]))
-        if linked & seen:
-            continue
-        seen.update(linked)
-        out.append(row)
-    return out
-
-
-def _select_display_items(groups: dict, max_total: int = 6) -> list[tuple[int, dict]]:
-    """Select flat (score, game) display pairs in exact markdown rendering order."""
-    selected: list[tuple[int, dict]] = []
-    tier_items = list(groups.items())
-    for score, games in tier_items:
-        if len(selected) >= max_total:
-            break
-        cap = min(2 if len(tier_items) >= 3 else 3, max_total - len(selected))
-        for g in games[:cap]:
-            selected.append((int(score), g))
-    return selected
-
-
-def _markdown(groups, avoid, players, horror, budget, mode="online", tag=None):
-    badges = [
-        f"`{players}人`",
-        f"`{_HORROR_ZH.get(horror, horror)}`",
-        f"`{_BUDGET_ZH.get(budget, budget)}`",
-        f"`{_MODE_ZH.get(mode, mode)}`",
-    ]
-    if tag:
-        badges.append(f"`{tag}`")
-    lines = [f"**🎮 今晚玩什么 · 筛选结果**  {' '.join(badges)}"]
-
-    shown_total = 0
-    max_total = 6
-    tier_items = list(groups.items())
-    for tier_idx, (score, games) in enumerate(tier_items):
-        if shown_total >= max_total:
-            break
-        tier = REVIEW_TIERS[int(score)]
-        cap = min(2 if len(tier_items) >= 3 else 3, max_total - shown_total)
-        batch = games[:cap]
-        if not batch:
-            continue
-        lines.append("")
-        if tier_idx > 0:
-            lines.append("---")
-        if int(score) == 0:
-            lines.append("**🧪 整活新品 & 免费试玩专区**")
-        else:
-            lines.append(f"**{tier['stars']} {tier['zh']}**")
-
-        for g in batch:
-            shown_total += 1
-            if g["is_free"]:
-                price = "`免费`"
-            elif g.get("price_cny"):
-                price = f"`¥{float(g['price_cny']):g}`"
-                if g.get("has_demo"):
-                    price += " `含Demo`"
-            elif g.get("has_demo"):
-                price = "`免费Demo`"
-            else:
-                price = "`待定`"
-
-            meta_parts = [price]
-            if g.get("max_players"):
-                meta_parts.append(f"`最多{g['max_players']}人`")
-            if int(score) > 0:
-                pos_pct = f"{float(g.get('positive_pct') or 0):.1f}%"
-                if g.get("schinese_pct") is not None:
-                    meta_parts.append(f"好评 {pos_pct}（简中 {float(g['schinese_pct']):.1f}%）")
-                elif g.get("total_reviews"):
-                    meta_parts.append(f"好评 {pos_pct}（{g['total_reviews']}篇）")
-                else:
-                    meta_parts.append(f"好评 {pos_pct}")
-            else:
-                if g.get("current_players"):
-                    meta_parts.append(f"当前在线 {g['current_players']} 人")
-                if g.get("followers"):
-                    meta_parts.append(f"关注 {g['followers']} 人")
-                if g.get("release_age_days") is not None:
-                    meta_parts.append(f"上线{g['release_age_days']}天")
-
-            lines.append("")
-            lines.append(f"**{shown_total}. {_fmt_title(g['name'])}**  {' · '.join(meta_parts)}")
-
-            desc = _truncate(g.get("short_desc_zh") or g.get("short_desc"), 64)
-            steam_url = f"https://store.steampowered.com/app/{g.get('demo_appid') or g['appid']}/"
-            if desc:
-                lines.append(f"{desc}  [商店页]({steam_url})")
-            else:
-                lines.append(f"🔗 [前往 Steam]({steam_url})")
-
-            human_curators = [c for c in (g.get("curators") or []) if not str(c).startswith("Steam")]
-            quotes = g.get("quotes") or []
-            rendered_quote = False
-            for q in quotes[:1]:
-                q_text = str(q.get("quote_text") or "").strip()
-                if not q_text:
-                    continue
-                rendered_quote = True
-                if q_text.startswith("[鉴赏家·"):
-                    end_bracket = q_text.find("]")
-                    curator_label = q_text[5:end_bracket] if end_bracket > 5 else "鉴赏家"
-                    body = _truncate(q_text[end_bracket + 1 :].strip(), 72) if end_bracket > 0 else _truncate(q_text, 72)
-                    url = _compact_url(q.get("review_url") or steam_url)
-                    lines.append(f"> 🏅 鉴赏家 **{curator_label}**：{body}（[查看评测]({url})）")
-                else:
-                    body = _truncate(q_text, 72)
-                    url = _compact_url(q.get("review_url") or steam_url)
-                    lines.append(f"> 💬 玩家评：{body}（👍{q.get('votes_helpful', 0)} · [原评]({url})）")
-            if not rendered_quote and human_curators:
-                lines.append(f"🏅 鉴赏家推荐：{'、'.join(human_curators[:3])}")
-
-    lines.extend(["", "---", "**⚠️ 避雷榜**"])
-    if avoid:
-        for g in avoid[:3]:
-            reasons = g.get("avoid_reasons") or []
-            reason_text = "、".join(map(str, reasons)) if isinstance(reasons, list) else str(reasons)
-            fallback_tier = REVIEW_TIERS.get(int(g.get("review_score") or 0), REVIEW_TIERS[0])["zh"]
-            lines.append(f"• **{_fmt_title(g['name'])}** — {reason_text or fallback_tier}")
-            for q in (g.get("negative_quotes") or [])[:1]:
-                q_body = _truncate(q.get("quote_text"), 75)
-                if q_body:
-                    lines.append(f"> 避雷证据（来自玩家评测）：{q_body}（[原评]({q.get('review_url', '')})）")
-    else:
-        lines.append("• 暂无")
-
-    lines.extend(["", "💡 直接回 `第2个不好玩，推荐点别的` / `玩过 游戏名` / `换一批` 自动记云端并换新"])
-    return "\n".join(lines)
-
-
-def _live_curator_recommend(horror, budget, players, mode, excluded, limit_per_tier, session_duration, tag):
+def _live_curator_recommend(criteria, excluded, limit_per_tier, *, horror, budget, players, mode, tag, session_duration):
+    """No snapshot reachable: ask a few curators directly. Coarser data, same filters and ranking."""
     client = SteamClient()
     by_app: dict[int, dict] = {}
     for curator in CURATOR_SOURCES[:4]:
@@ -471,10 +369,7 @@ def _live_curator_recommend(horror, budget, players, mode, excluded, limit_per_t
             continue
         for item in extractor.parse_curator_recommendations(raw, curator_name=curator["name"], clanid=curator["clanid"]):
             aid = int(item["appid"])
-            if aid in excluded:
-                continue
             tag_ids = set(item.get("tag_ids", []))
-            h_level = "scary" if {1667, 3978} & tag_ids else ("mild" if 1721 in tag_ids else "none")
             rec = by_app.setdefault(
                 aid,
                 {
@@ -488,7 +383,7 @@ def _live_curator_recommend(horror, budget, players, mode, excluded, limit_per_t
                     "price_cny": item.get("price_cny", 0.0),
                     "is_free": item.get("is_free", 0),
                     "has_demo": item.get("has_demo", 0),
-                    "horror_level": h_level,
+                    "horror_level": "scary" if {1667, 3978} & tag_ids else ("mild" if 1721 in tag_ids else "none"),
                     "max_players": item.get("max_players"),
                     "online_coop": 1,
                     "local_coop": int(3841 in tag_ids or 7368 in tag_ids),
@@ -519,52 +414,30 @@ def _live_curator_recommend(horror, budget, players, mode, excluded, limit_per_t
 
     if not by_app:
         return None
-
-    groups = {}
-    avoid = []
-    for g in by_app.values():
-        if not db.is_playable_game(g):
-            continue
-        if horror in {"none", "mild", "scary"} and g["horror_level"] != horror:
-            continue
-        if players and g.get("max_players") and int(g["max_players"]) < players:
-            continue
-        if budget == "free_or_demo" and not (g["is_free"] or g["has_demo"]):
-            continue
-        if budget == "under_50":
-            price_val = g.get("price_cny")
-            is_under_50 = bool(g["is_free"]) or (price_val is not None and 0 < float(price_val) < 50) or (bool(g["has_demo"]) and not price_val)
-            if not is_under_50:
-                continue
-        if budget == "any_paid" and g["is_free"]:
-            continue
-        if tag and not db._matches_tag(g, tag):
-            continue
-        fmt = _format_game(g, None)
-        if g.get("is_avoid"):
-            avoid.append(fmt)
-        else:
-            groups.setdefault(str(fmt["review_score"]), []).append(fmt)
-
-    for k in list(groups.keys()):
-        groups[k] = sorted(groups[k], key=lambda x: x.get("curator_count", 0), reverse=True)[: max(1, int(limit_per_tier))]
-    displayed = [g for _, g in _select_display_items(groups)]
-    query = {"horror": horror, "budget": budget, "players": players, "mode": mode, "session_duration": session_duration, "tag": tag}
-    return {
-        "status": "ok",
-        "groups": groups,
-        "recommended": displayed,
-        "avoid_list": avoid[:3],
-        "query": query,
-        "meta": {
-            "source": "live_curators",
-            "excluded_appids": sorted(excluded),
-            "count": sum(map(len, groups.values())),
-            "session_duration": session_duration,
-            "session_duration_advisory": True,
-        },
-        "markdown_preview": _markdown(groups, avoid[:3], players, horror, budget, mode, tag=tag),
+    pool = engine.drop_excluded([g for g in by_app.values() if engine.matches(g, criteria)], excluded)
+    ranked = engine.rank([g for g in pool if not g.get("is_avoid")], criteria)
+    groups = {
+        tier: [_format_game(g, None) for g in games]
+        for tier, games in engine.group_by_tier(ranked, limit_per_tier).items()
     }
+    avoid = [_format_game(g, None) for g in engine.rank([g for g in pool if g.get("is_avoid")], criteria)[:3]]
+    return _recommendation_payload(
+        groups,
+        avoid,
+        criteria,
+        horror=horror,
+        budget=budget,
+        players=players,
+        mode=mode,
+        tag=tag,
+        session_duration=session_duration,
+        source="live_curators",
+        extra_meta={"excluded_appids": sorted(excluded)},
+        snapshot={},
+    )
+
+
+# --------------------------------------------------------------------------- tools
 
 
 def recommend_coop_games(
@@ -579,6 +452,23 @@ def recommend_coop_games(
     scope: str = "default",
     extra_excluded: Optional[list[int]] = None,
 ) -> dict:
+    """推荐今晚和朋友开黑的 Steam 联机游戏：按 Steam 九档评价分组，附鉴赏家/玩家原话理由和避雷榜。
+
+    调用规则：
+    1. 用户没说清人数、恐怖接受度、预算、时长时，先用已知参数调用（confirmed=False），
+       工具返回 status=need_more_info 和问题列表；请在【一轮回复】内把问题问完，不要自己猜。
+    2. 拿到回答后带上参数并设置 confirmed=True 再调用一次，返回分组榜单。
+    3. 直接把 markdown_preview 展示给用户即可；recommended 是展示顺序（"第2个"即 recommended[1]）。
+
+    参数：
+    - horror: none 不恐怖 / mild 微恐（含搞笑向恐怖）/ scary 越吓人越好 / any 都行
+    - budget: free_or_demo 只看免费或有免费 Demo / under_50 50元以内 / any_paid 只看付费 / any 不限
+    - players: 今晚人数，过滤掉人数上限不够的游戏
+    - mode: online 在线合作 / local 本地同屏 / any
+    - session_duration: short（短局 30-60 分钟）/ medium（一两个小时）/ long（不限时、通宵），影响排序
+    - tag: 偏好类型，如 独立 / demo / 生存 / 解谜 / 肉鸽 / 沙盒 / 射击 / 欢乐
+    - scope: 记录分组（同一群/同一人共享"玩过/避雷"名单），默认 default
+    """
     questions = _question_list(horror, budget, players, session_duration)
     if not confirmed and questions:
         return {
@@ -592,14 +482,18 @@ def recommend_coop_games(
             "instruction_for_assistant": "请补齐筛选参数并设置 confirmed=True。",
             "questions": _question_list(horror, budget, players, session_duration),
         }
-    log = _load_log()
-    excluded = _excluded(log, scope=scope)
+    criteria = engine.Criteria.build(
+        horror=horror, budget=budget, players=players, mode=mode, tag=tag, session=session_duration
+    )
+    excluded = _excluded(_load_log(), scope=scope)
     if extra_excluded:
         excluded |= {int(x) for x in extra_excluded if str(x).isdigit()}
+    shape = dict(horror=horror, budget=budget, players=players, mode=mode, tag=tag, session_duration=session_duration)
+
     conn = _open_snapshot()
     if conn is None:
         if DB_PATH == DEFAULT_DB_PATH:
-            live = _live_curator_recommend(horror, budget, players, mode, excluded, limit_per_tier, session_duration, tag)
+            live = _live_curator_recommend(criteria, excluded, limit_per_tier, **shape)
             if live is not None:
                 return live
         return {
@@ -618,70 +512,34 @@ def recommend_coop_games(
                 "avoid_list": [],
                 "markdown_preview": "",
             }
-        games = _dedupe_demo_pairs(_filtered(conn, horror, budget, players, mode, excluded, tag=tag))
-        groups = {}
-        for game in games:
-            score = int(game.get("review_score") or 0)
-            groups.setdefault(score, []).append(_format_game(game, conn))
-        groups = {str(k): v[: max(1, int(limit_per_tier))] for k, v in sorted(groups.items(), reverse=True)}
-        ids = {g["appid"] for values in groups.values() for g in values}
-        def _avoid_matches_horror(g: dict) -> bool:
-            if horror == "any":
-                return True
-            hl = g.get("horror_level", "none")
-            if horror == "mild":
-                tags = " ".join(map(str, g.get("tags_json") or []))
-                return hl == "mild" or (hl == "scary" and ("欢乐" in tags or "喜剧" in tags))
-            return hl == horror
-
-        avoid = [
-            _format_game(g, conn)
-            for g in db.get_avoid_list(conn, 20)
-            if int(g["appid"]) not in excluded
-            and int(g["appid"]) not in ids
-            and _avoid_matches_horror(g)
-            and (not players or g.get("max_players") is None or int(g.get("max_players")) >= players)
-            and (mode == "any" or (mode == "online" and g.get("online_coop")) or (mode == "local" and g.get("local_coop")))
-            and (not tag or db._matches_tag(g, tag))
-        ]
-        avoid = [
-            g
-            for g in avoid
-            if budget == "any"
-            or (budget == "free_or_demo" and (g["is_free"] or g["has_demo"]))
-            or (
-                budget == "under_50"
-                and (
-                    g["is_free"]
-                    or (g.get("price_cny") is not None and 0 < float(g["price_cny"]) < 50)
-                    or (g["has_demo"] and not g.get("price_cny"))
-                )
-            )
-            or (budget == "any_paid" and not g["is_free"])
-        ][:3]
-        displayed = [g for _, g in _select_display_items(groups)]
-        query = {"horror": horror, "budget": budget, "players": players, "mode": mode, "session_duration": session_duration, "tag": tag}
-        return {
-            "status": "ok",
-            "groups": groups,
-            "recommended": displayed,
-            "avoid_list": avoid,
-            "query": query,
-            "meta": {
-                "source": "snapshot",
-                "scope": scope,
-                "excluded_appids": sorted(excluded),
-                "count": sum(map(len, groups.values())),
-                "session_duration": session_duration,
-                "session_duration_advisory": True,
-            },
-            "markdown_preview": _markdown(groups, avoid, players, horror, budget, mode, tag=tag),
+        pool = engine.drop_excluded([r for r in db.candidate_rows(conn) if engine.matches(r, criteria)], excluded)
+        picks = engine.dedupe_pairs(engine.rank(pool, criteria))
+        groups = {
+            tier: [_format_game(g, conn) for g in games]
+            for tier, games in engine.group_by_tier(picks, limit_per_tier).items()
         }
+        shown_ids = {g["appid"] for games in groups.values() for g in games}
+        # The avoid list warns about games the group might actually reach for: same filters, most tempting first.
+        traps = engine.drop_excluded(
+            [r for r in db.candidate_rows(conn, avoid=True) if engine.matches(r, criteria) and int(r["appid"]) not in shown_ids],
+            excluded,
+        )
+        avoid = [_format_game(g, conn) for g in engine.dedupe_pairs(engine.rank(traps, criteria))[:3]]
+        return _recommendation_payload(
+            groups,
+            avoid,
+            criteria,
+            source="snapshot",
+            extra_meta={"scope": scope, "excluded_appids": sorted(excluded)},
+            snapshot=_snapshot_info(conn),
+            **shape,
+        )
     finally:
         conn.close()
 
 
 def get_game_card(appid: int, include_quotes: int = 3) -> dict:
+    """单款游戏的证据卡：全语言/简中双轨好评率、鉴赏家背书、玩家正负评原话（附原文链接）与避雷原因。"""
     conn = _open_snapshot()
     if conn is None:
         return {"status": "empty_snapshot", "appid": appid, "message": "本地游戏快照不存在。"}
@@ -690,17 +548,12 @@ def get_game_card(appid: int, include_quotes: int = 3) -> dict:
         if game is None:
             return {"status": "not_found", "appid": appid}
         card = _format_game(game, conn)
-        rows = conn.execute(
-            "SELECT * FROM game_quotes WHERE appid=? AND voted_up=1 ORDER BY votes_helpful DESC LIMIT ?",
-            (appid, max(1, include_quotes)),
-        ).fetchall()
-        rows += conn.execute(
-            "SELECT * FROM game_quotes WHERE appid=? AND voted_up=0 ORDER BY votes_helpful DESC LIMIT ?",
-            (appid, max(1, include_quotes)),
-        ).fetchall()
-        card["quotes"] = [db._decode(r) for r in rows]
-        card["positive_quotes"] = [q for q in card["quotes"] if q.get("voted_up")][:include_quotes]
-        card["negative_quotes"] = [q for q in card["quotes"] if not q.get("voted_up")][:include_quotes]
+        rows = db.get_quotes(conn, int(appid))
+        n = max(1, int(include_quotes))
+        card["positive_quotes"] = _pick_quotes(rows, positive=True, limit=n)
+        card["negative_quotes"] = _pick_quotes(rows, positive=False, limit=n)
+        card["quotes"] = card["positive_quotes"] + card["negative_quotes"]
+        card["snapshot"] = _snapshot_info(conn)
         card["status"] = "ok"
         return card
     finally:
@@ -708,6 +561,7 @@ def get_game_card(appid: int, include_quotes: int = 3) -> dict:
 
 
 def resolve_game(query: str, limit: int = 5) -> dict:
+    """把模糊游戏名解析成 AppID：先查本地快照，不够再实时搜 Steam 商店。"""
     conn = _open_snapshot()
     local = []
     if conn is not None:
@@ -771,6 +625,7 @@ def log_play(
     scope: str = "default",
     name: str = "",
 ) -> dict:
+    """记录玩过 / 踩雷 / 想玩。played 与 avoided 会从之后的推荐里排除（连同对应的 Demo/正式版）。"""
     if status not in {"played", "avoided", "wishlist"}:
         return {"status": "error", "message": "status 必须是 played、avoided 或 wishlist。"}
     aid = int(appid)
@@ -804,6 +659,7 @@ def log_play(
 
 
 def unlog_play(appid: int, scope: str = "default") -> dict:
+    """撤销一条玩过/避雷/想玩记录，该游戏会重新进入推荐。"""
     aid = int(appid)
     scope_key = scope or "default"
     log = _load_log()
@@ -824,6 +680,7 @@ def unlog_play(appid: int, scope: str = "default") -> dict:
 
 
 def list_play_log(scope: str = "default") -> dict:
+    """列出该分组的玩过/避雷/想玩记录（最新在前）。"""
     scope_key = scope or "default"
     log = _load_log()
     records = sorted(
@@ -832,73 +689,6 @@ def list_play_log(scope: str = "default") -> dict:
         reverse=True,
     )
     return {"status": "ok", "scope": scope_key, "records": records}
-
-
-def _demo_radar_markdown(items: list[dict], max_age_days: int | None, horror: str, players: int | None, mode: str, tag: str | None = None, widened: bool = False) -> str:
-    badges = [
-        f"`近{max_age_days}天`" if max_age_days and not widened else "`全周期潜力试玩`",
-        f"`{_MODE_ZH.get(mode, mode)}`",
-    ]
-    if players:
-        badges.append(f"`{players}人`")
-    if horror and horror != "any":
-        badges.append(f"`{_HORROR_ZH.get(horror, horror)}`")
-    if tag:
-        badges.append(f"`{tag}`")
-    lines = [f"**🧪 潜力新 Demo 雷达**  {' '.join(badges)}"]
-    if not items:
-        lines.extend(["", "当前筛选条件下暂无新上架的高潜力 Demo，试试放宽人数或恐怖条件。"])
-        return "\n".join(lines)
-    for i, g in enumerate(items, 1):
-        age = g.get("release_age_days")
-        meta_parts = [f"`上线{age}天`" if age is not None else "`热门试玩`"]
-        if g.get("max_players"):
-            meta_parts.append(f"`最多{g['max_players']}人`")
-        meta_parts.append(f"潜力分 **{float(g.get('potential_score') or 0):.1f}**")
-        lines.append("")
-        lines.append(f"**{i}. {_fmt_title(g['name'])}**  {' · '.join(meta_parts)}")
-
-        signal_parts: list[str] = []
-        ccu = int(g.get("current_players") or 0)
-        fol = int(g.get("followers") or 0)
-        d_ccu = int(g.get("delta_ccu") or 0)
-        d_fol = int(g.get("delta_followers") or 0)
-        news = int(g.get("recent_news_count") or 0)
-        if ccu > 0:
-            ccu_txt = f"在线 **{ccu}** 人"
-            if d_ccu >= 15:
-                ccu_txt += f"（↑+{d_ccu}）"
-            signal_parts.append(ccu_txt)
-        if fol > 0:
-            est_low = fol * 7
-            est_high = fol * 12
-            if d_fol >= 10:
-                fol_txt = f"关注 **{fol}** 人（↑+{d_fol}/天）"
-            elif est_low >= 1000:
-                fol_txt = f"关注 **{fol}** 人（约 {est_low / 1000:.1f}k–{est_high / 1000:.1f}k 愿望单）"
-            else:
-                fol_txt = f"关注 **{fol}** 人"
-            signal_parts.append(fol_txt)
-        if news > 0:
-            signal_parts.append(f"近14天更新 {news} 次")
-        if g.get("has_schinese"):
-            signal_parts.append("简中")
-        if g.get("has_trailer"):
-            signal_parts.append("含预告")
-        if g.get("has_ai_disclosure"):
-            signal_parts.append("⚠️AI披露")
-        if signal_parts:
-            lines.append(f"📈 {' · '.join(signal_parts)}")
-
-        target_id = g.get("demo_appid") or g["appid"]
-        steam_url = f"https://store.steampowered.com/app/{target_id}/"
-        desc = _truncate(g.get("short_desc_zh") or g.get("short_desc"), 72)
-        if desc:
-            lines.append(f"{desc}  [去试玩]({steam_url})")
-        else:
-            lines.append(f"🔗 [前往 Steam 试玩]({steam_url})")
-    lines.extend(["", "💡 直接回 `第2个不好玩，推荐点别的` / `换一批` 自动记录并换新"])
-    return "\n".join(lines)
 
 
 def discover_potential_demos(
@@ -913,8 +703,7 @@ def discover_potential_demos(
     extra_excluded: Optional[list[int]] = None,
 ) -> dict:
     """发现刚上线（1–14天）或处于试玩阶段的高潜力小而美 Demo，按实时在线/本体关注/日增速综合排序。"""
-    log = _load_log()
-    excluded = _excluded(log, scope=scope)
+    excluded = _excluded(_load_log(), scope=scope)
     if extra_excluded:
         excluded |= {int(x) for x in extra_excluded if str(x).isdigit()}
     conn = _open_snapshot()
@@ -926,32 +715,26 @@ def discover_potential_demos(
             "markdown_preview": "",
         }
     try:
-        rows = db.recommend_potential_demos(
-            conn,
-            max_age_days=max_age_days,
-            horror=horror,
-            players=players,
-            mode=mode,
-            tag=tag,
-            min_score=min_score,
-            limit=max(limit * 3, 24),
-        )
-        widened = False
-        rows = _dedupe_demo_pairs([r for r in rows if int(r.get("appid", 0)) not in excluded])
-        if not rows:
-            widened = True
+        def radar(age_cap, floor):
             rows = db.recommend_potential_demos(
                 conn,
-                max_age_days=None,
+                max_age_days=age_cap,
                 horror=horror,
                 players=players,
                 mode=mode,
                 tag=tag,
-                min_score=0.0,
+                min_score=floor,
                 limit=max(limit * 3, 24),
             )
-            rows = _dedupe_demo_pairs([r for r in rows if int(r.get("appid", 0)) not in excluded])
+            return engine.dedupe_pairs(engine.drop_excluded(rows, excluded))
+
+        widened = False
+        rows = radar(max_age_days, min_score)
+        if not rows:
+            widened = True
+            rows = radar(None, 0.0)
         items = [_format_game(r, conn) for r in rows[: max(1, int(limit))]]
+        snapshot = _snapshot_info(conn)
         return {
             "status": "ok",
             "items": items,
@@ -968,8 +751,11 @@ def discover_potential_demos(
                 "count": len(items),
                 "widened": widened,
                 "excluded_appids": sorted(excluded),
+                "snapshot": snapshot,
             },
-            "markdown_preview": _demo_radar_markdown(items, max_age_days, horror, players, mode, tag=tag, widened=widened),
+            "markdown_preview": render.demo_radar_markdown(
+                items, max_age_days, horror, players, mode, tag=tag, widened=widened, snapshot_built_at=snapshot.get("built_at")
+            ),
         }
     finally:
         conn.close()
@@ -977,8 +763,10 @@ def discover_potential_demos(
 
 def tonight_playbook() -> str:
     return (
-        "请最多用一轮回复询问四个问题：人数、恐怖接受度、预算（免费/Demo、50元以内或不限）和游玩时长（如有偏好类型如独立/生存也可一并传入 tag）；"
-        "随后调用 recommend_coop_games 并设置 confirmed=True，优先展示有 Steam 鉴赏家精选背书的游戏、星级、鉴赏家/玩家双轨理由和避雷榜。"
+        "请最多用一轮回复询问四个问题：人数、恐怖接受度、预算（免费/Demo、50元以内或不限）和游玩时长（短局/一两个小时/不限时）；"
+        "如有偏好类型（独立/生存/肉鸽等）一并传入 tag。随后调用 recommend_coop_games 并设置 confirmed=True，"
+        "直接展示 markdown_preview：按 Steam 九档分组、鉴赏家/玩家双轨理由和避雷榜。"
+        "用户说某款玩过或不好玩时调用 log_play，之后的推荐会自动排除。"
     )
 
 

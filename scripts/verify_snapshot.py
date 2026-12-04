@@ -71,10 +71,22 @@ def main(argv=None):
                         r[0] in x.get("review", "") for x in rows if isinstance(x, dict)
                     ):
                         e.append(f"quote substring mismatch appid={r[2]} quote={r[0]}")
+        quote_count = c.execute("SELECT COUNT(*) FROM game_quotes").fetchone()[0]
+        player_quotes = c.execute(
+            "SELECT COUNT(*) FROM game_quotes WHERE quote_text NOT LIKE '[鉴赏家·%'"
+        ).fetchone()[0]
+        zh_rows = c.execute("SELECT COUNT(*) FROM games WHERE COALESCE(short_desc_zh, '') <> ''").fetchone()[0]
+        meta = {}
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_meta'").fetchone():
+            meta = {str(r[0]): str(r[1]) for r in c.execute("SELECT key, value FROM snapshot_meta")}
         print(
-            f"games={c.execute('SELECT COUNT(*) FROM games').fetchone()[0]} "
-            f"quotes={c.execute('SELECT COUNT(*) FROM game_quotes').fetchone()[0]} tiers={tiers}"
+            f"games={game_count} quotes={quote_count} player_quotes={player_quotes} "
+            f"zh_summaries={zh_rows} review_source={meta.get('review_source', '?')} "
+            f"built_at={meta.get('built_at', '?')} tiers={tiers}"
         )
+        if game_count and not player_quotes and not a.allow_empty:
+            # Not fatal (Steam may throttle review pages for a day), but loud in the Actions run summary.
+            print("::warning title=No player review quotes::Snapshot has curator blurbs only; Steam review fetching failed.")
     except Exception as x:
         e.append(str(x))
     finally:
