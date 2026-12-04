@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
+import secrets
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -16,6 +19,13 @@ KOOK_API_BASE = "https://www.kookapp.cn/api/v3"
 KOOK_CONTENT_LIMIT = 1800
 RETRY_BASE_DELAY = 2.0
 PENDING_TTL_SECONDS = 600.0
+
+# Group vote card (README §四). KOOK_VOTE_SECONDS sets the window (0 turns the card off);
+# KOOK_VOTE_QUORUM closes it early once that many people voted (0 = the party size asked for).
+VOTE_SECONDS_DEFAULT = 180.0
+VOTE_MIN_CANDIDATES = 2
+VOTE_MAX_CANDIDATES = 10  # a reply lists at most 6; a card allows 50 modules
+VOTE_HANDOVER_MARGIN = 15.0  # no vote opens unless it can close this long before the run hands over
 
 _HORROR_NEG_RE = re.compile(r"(?:不|别|勿|不要|不想|怕|拒绝|非)[^，。,！!？?\n]{0,4}(?:恐怖|吓人|惊悚)")
 _PAID_NOT_FREE_RE = re.compile(r"(?:不要免费|不玩免费|别免费|非免费|付费|买断|花钱)")
@@ -355,9 +365,41 @@ class KookBotSession:
         self.last_query: dict[str, dict[str, Any]] = {}
         self.session_shown: dict[str, set[int]] = {}
         self.seen_games_cache: dict[str, dict[int, str]] = {}
+        # Set while handling a message whose reply shows a fresh list; the WS layer turns it into a vote card.
+        self.vote_offers: dict[str, dict[str, Any]] = {}
         self.cooldown_sec = cooldown_sec
         self.pending_ttl_sec = pending_ttl_sec
         self.bot_name = bot_name
+
+    def _offer_vote(
+        self,
+        channel_id: str,
+        scope_key: str,
+        action: str,
+        params: dict[str, Any],
+        shown: list[dict[str, Any]],
+    ) -> None:
+        if len(shown) < VOTE_MIN_CANDIDATES:
+            return
+        self.vote_offers[channel_id] = {
+            "scope": scope_key,
+            "action": action,
+            "query": dict(params),
+            "candidates": [dict(g) for g in shown],
+            "party_size": _coerce_players(params.get("players"), 4),
+        }
+
+    def handle_message_with_vote(
+        self,
+        channel_id: str,
+        text: str,
+        is_mentioned: bool = True,
+        scope: str | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """``handle_message`` plus the vote offer for its reply (None unless the reply shows a new list)."""
+        reply = self.handle_message(channel_id, text, is_mentioned, scope)
+        offer = self.vote_offers.pop(channel_id, None)
+        return reply, (offer if reply else None)
 
     def _active_recent_recs(self, channel_id: str, now: float) -> list[dict[str, Any]]:
         recs = self.last_recommendations.get(channel_id) or []
@@ -500,6 +542,7 @@ class KookBotSession:
     ) -> str | None:
         now = time.time()
         scope_key = scope or "default"
+        self.vote_offers.pop(channel_id, None)
         if channel_id in self.pending_channels:
             since = self.pending_since.get(channel_id, now)
             if now - since > self.pending_ttl_sec:
@@ -554,7 +597,7 @@ class KookBotSession:
             recs = server.list_play_log(scope=scope_key).get("records") or []
             if not recs:
                 return "📋 本群还没有已玩过或不想玩的记录。推荐结果后直接回复 `第2个不好玩，推荐点别的` 或 `玩过 游戏名` 就能自动云端记录！"
-            status_badge = {"played": "✅ 已玩过", "avoided": "🚫 不感兴趣", "wishlist": "⭐ 想玩"}
+            status_badge = {"played": "✅ 已玩过", "avoided": "🚫 不感兴趣", "wishlist": "⭐ 想玩", "picked": "🎯 群投票选中"}
             lines = [f"📋 **本群云端记录（共 {len(recs)} 款）**"]
             for r in recs[:15]:
                 name = server._fmt_title(r["name"]) if r.get("name") else f"AppID {r['appid']}"
@@ -572,7 +615,10 @@ class KookBotSession:
                 return "当前没有可撤销的记录。"
             target_rec = None
             if not target_text:
-                target_rec = recs[0]
+                # A bare 撤销 undoes the group's own latest feedback; vote picks are only undone by name/AppID.
+                target_rec = next((r for r in recs if r.get("status") != "picked"), None)
+                if target_rec is None:
+                    return "最近没有玩过/避雷/想玩记录可撤销；群投票选中的游戏请发 `撤销 <AppID>`。"
             else:
                 m_id = re.search(r"\d{3,10}", target_text)
                 if m_id:
@@ -588,6 +634,8 @@ class KookBotSession:
                 return f"没有在已记录清单中找到「{target_text}」，发 `已记录` 可查看全部记录。"
             res_undo = server.unlog_play(int(target_rec["appid"]), scope=scope_key)
             name = server._fmt_title(res_undo["name"]) if res_undo.get("name") else f"AppID `{target_rec['appid']}`"
+            if target_rec.get("status") == "picked":
+                return f"↩️ 已撤销 **{name}**（`{target_rec['appid']}`）的群投票选中记录。"
             return f"↩️ 已撤销 **{name}**（`{target_rec['appid']}`）的记录，后续可重新推荐。"
 
         if intent["action"] == "reroll":
@@ -610,6 +658,7 @@ class KookBotSession:
             if res.get("status") != "ok" or not shown or not res.get("markdown_preview"):
                 self.session_shown[channel_id] = set()
                 return "这组条件下的备选都看完啦！可以换个筛选条件，或者发 `@我 潜力demo` 挖刚上架的新试玩。"
+            self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown)
             return res["markdown_preview"]
 
         if intent["action"] == "feedback":
@@ -648,6 +697,7 @@ class KookBotSession:
                     reset_session_shown=False,
                 )
                 if res.get("status") == "ok" and shown and res.get("markdown_preview"):
+                    self._offer_vote(channel_id, scope_key, last_q["action"], last_q["params"], shown)
                     return f"{confirm}\n\n{res['markdown_preview']}"
                 return f"{confirm}\n\n当前条件下暂时没有更多备选了，试试放宽条件或发 `@我 潜力demo`！"
             return confirm
@@ -657,7 +707,7 @@ class KookBotSession:
             self.pending_since.pop(channel_id, None)
             self.last_reply_at[channel_id] = now
             p = intent.get("params") or {}
-            res, _ = self._run_query(
+            res, shown = self._run_query(
                 channel_id,
                 scope_key,
                 now,
@@ -667,6 +717,7 @@ class KookBotSession:
             )
             if res.get("status") != "ok" or not res.get("markdown_preview"):
                 return "当前筛选条件下暂无潜力新 Demo，试试直接发送 `@我 潜力demo` 查看全部！"
+            self._offer_vote(channel_id, scope_key, "potential_demos", p, shown)
             return res["markdown_preview"]
 
         if intent["action"] == "ask":
@@ -700,7 +751,7 @@ class KookBotSession:
             self.pending_since.pop(channel_id, None)
             self.last_reply_at[channel_id] = now
             p = intent["params"]
-            res, _ = self._run_query(
+            res, shown = self._run_query(
                 channel_id,
                 scope_key,
                 now,
@@ -710,6 +761,7 @@ class KookBotSession:
             )
             if res.get("status") != "ok" or not res.get("markdown_preview"):
                 return "当前筛选条件下暂无匹配游戏，试试放宽条件（例如：`4人 都行 价格无所谓`）！"
+            self._offer_vote(channel_id, scope_key, "recommend", p, shown)
             return res["markdown_preview"]
 
         self.pending_channels[channel_id] = intent.get("params") or {}
@@ -802,6 +854,225 @@ def startup_backlog(
     return backlog
 
 
+# --------------------------------------------------------------------------- group vote
+
+
+def vote_settings() -> tuple[float, int]:
+    """``(window seconds, quorum override)`` from KOOK_VOTE_SECONDS / KOOK_VOTE_QUORUM; blank keeps the defaults."""
+
+    def read(name: str, default: float) -> float:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value):
+            print(f"Ignoring {name}={raw!r}: not a number", flush=True)
+            return default
+        return value
+
+    return max(0.0, read("KOOK_VOTE_SECONDS", VOTE_SECONDS_DEFAULT)), max(0, int(read("KOOK_VOTE_QUORUM", 0)))
+
+
+def tally_votes(candidate_ids: list[int], ballots: dict[str, int]) -> tuple[list[int], int | None, bool]:
+    """Count one ballot per voter: ``(counts in list order, winner index, tie)``.
+
+    Most votes wins. A tie goes to the game ranked higher in the recommendation list
+    (the ranking is the best tie-break there is) and is flagged, so stats can leave it out.
+    Nobody voted: no winner.
+    """
+    counts = [0] * len(candidate_ids)
+    position = {int(aid): i for i, aid in enumerate(candidate_ids)}
+    for aid in ballots.values():
+        i = position.get(int(aid))
+        if i is not None:
+            counts[i] += 1
+    top = max(counts, default=0)
+    if top == 0:
+        return counts, None, False
+    return counts, counts.index(top), counts.count(top) > 1
+
+
+def parse_button_click(d: dict[str, Any]) -> dict[str, Any] | None:
+    """A card button click from a gateway event's ``d``, or None for any other event.
+
+    KOOK reports clicks on ``click: "return-val"`` buttons as a system message (type 255)
+    whose ``extra.type`` is ``message_btn_click``; ``extra.body`` carries msg_id (the card),
+    user_id, value, target_id (the channel) and user_info.
+    See https://developer.kookapp.cn/doc/event/user (Card 消息中的 Button 点击事件).
+    """
+    if not isinstance(d, dict) or d.get("type") != 255:
+        return None
+    extra = d.get("extra")
+    if not isinstance(extra, dict) or extra.get("type") != "message_btn_click":
+        return None
+    body = extra.get("body")
+    if not isinstance(body, dict):
+        return None
+    user_info = body.get("user_info") if isinstance(body.get("user_info"), dict) else {}
+    user_id = str(body.get("user_id") or user_info.get("id") or "")
+    value = str(body.get("value") or "")
+    if not user_id or not value:
+        return None
+    return {
+        "msg_id": str(body.get("msg_id") or ""),
+        "user_id": user_id,
+        "value": value,
+        "channel_id": str(body.get("target_id") or ""),
+        "is_bot": bool(user_info.get("bot")),
+    }
+
+
+@dataclass
+class VoteResult:
+    reason: str  # quorum | timeout | superseded
+    counts: list[int]
+    voters: int
+    winner_index: int | None
+    tie: bool
+    closed_at: float
+
+
+@dataclass
+class VoteRound:
+    """One vote card: who voted for what, until it closes."""
+
+    vote_id: str
+    channel_id: str
+    scope: str
+    candidates: list[dict[str, Any]]  # {"appid", "name"} in the order the reply listed them
+    opened_at: float
+    closes_at: float
+    quorum: int
+    action: str = "recommend"
+    query: dict[str, Any] = field(default_factory=dict)
+    msg_id: str = ""
+    ballots: dict[str, int] = field(default_factory=dict)  # user id -> appid; a new click replaces the old one
+    result: VoteResult | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self.result is not None
+
+    def game(self, appid: int) -> dict[str, Any] | None:
+        return next((g for g in self.candidates if g["appid"] == int(appid)), None)
+
+    def cast(self, user_id: str, appid: int) -> str:
+        """Record a click: new | changed | same | invalid | closed."""
+        if self.closed:
+            return "closed"
+        if not user_id or self.game(appid) is None:
+            return "invalid"
+        previous = self.ballots.get(user_id)
+        self.ballots[user_id] = int(appid)
+        if previous is None:
+            return "new"
+        return "same" if previous == int(appid) else "changed"
+
+    def quorum_reached(self) -> bool:
+        return self.quorum > 0 and len(self.ballots) >= self.quorum
+
+    def finish(self, reason: str, now: float) -> VoteResult | None:
+        if self.closed:
+            return None
+        counts, winner, tie = tally_votes([g["appid"] for g in self.candidates], self.ballots)
+        if reason == "superseded":  # the group asked for another batch, so this list has no winner
+            winner, tie = None, False
+        self.result = VoteResult(reason, counts, len(self.ballots), winner, tie, now)
+        return self.result
+
+    def winner(self) -> dict[str, Any] | None:
+        if self.result is None or self.result.winner_index is None:
+            return None
+        return self.candidates[self.result.winner_index]
+
+    def log_entry(self) -> dict[str, Any]:
+        """What the scope's vote_log keeps about this vote (see state_store.apply_vote_result)."""
+        result = self.result
+        if result is None:
+            raise ValueError("vote is still open")
+        winner = self.winner()
+        return {
+            "id": self.vote_id,
+            "at": result.closed_at,
+            "opened_at": self.opened_at,
+            "action": self.action,
+            "reason": result.reason,
+            "candidates": [g["appid"] for g in self.candidates],
+            "counts": list(result.counts),
+            "voters": result.voters,
+            "winner": winner["appid"] if winner else None,
+            "tie": result.tie,
+            "query": dict(self.query),
+        }
+
+
+class VoteBook:
+    """Open votes of this bot process, by id and by channel (at most one open vote per channel)."""
+
+    def __init__(self) -> None:
+        self.rounds: dict[str, VoteRound] = {}
+        self.by_channel: dict[str, str] = {}
+
+    def open(
+        self,
+        channel_id: str,
+        scope: str,
+        candidates: list[dict[str, Any]],
+        *,
+        now: float,
+        seconds: float,
+        quorum: int,
+        action: str = "recommend",
+        query: dict[str, Any] | None = None,
+    ) -> VoteRound:
+        vote_id = secrets.token_hex(6)
+        while vote_id in self.rounds:
+            vote_id = secrets.token_hex(6)
+        rnd = VoteRound(
+            vote_id=vote_id,
+            channel_id=channel_id,
+            scope=scope,
+            candidates=[{"appid": int(g["appid"]), "name": str(g.get("name") or "").strip()} for g in candidates],
+            opened_at=now,
+            closes_at=now + seconds,
+            quorum=quorum,
+            action=action,
+            query=dict(query or {}),
+        )
+        self.rounds[vote_id] = rnd
+        self.by_channel[channel_id] = vote_id
+        return rnd
+
+    def get(self, vote_id: str) -> VoteRound | None:
+        return self.rounds.get(vote_id)
+
+    def current(self, channel_id: str) -> VoteRound | None:
+        vote_id = self.by_channel.get(channel_id)
+        return self.rounds.get(vote_id) if vote_id else None
+
+    def _forget(self, rnd: VoteRound) -> None:
+        self.rounds.pop(rnd.vote_id, None)
+        if self.by_channel.get(rnd.channel_id) == rnd.vote_id:
+            self.by_channel.pop(rnd.channel_id, None)
+
+    def finish(self, vote_id: str, reason: str, now: float) -> VoteRound | None:
+        """Close an open vote and return it with its result; None when unknown or already closed."""
+        rnd = self.rounds.get(vote_id)
+        if rnd is None or rnd.finish(reason, now) is None:
+            return None
+        self._forget(rnd)
+        return rnd
+
+    def discard(self, vote_id: str) -> None:
+        """Drop a vote whose card never reached the channel: no result, nothing recorded."""
+        rnd = self.rounds.get(vote_id)
+        if rnd is not None:
+            self._forget(rnd)
+
+
 async def _kook_get_json(
     http: httpx.AsyncClient,
     path: str,
@@ -853,6 +1124,236 @@ async def _kook_get_json(
     raise RuntimeError(f"KOOK GET {path} exhausted before deadline")
 
 
+async def _kook_post(http: httpx.AsyncClient, path: str, payload: dict[str, Any], *, label: str) -> dict[str, Any] | None:
+    """POST to a KOOK v3 endpoint: the JSON body when KOOK answers code 0, else None (logged).
+
+    Retries once on HTTP 429 only. A create that timed out may still have gone through,
+    and a second vote card or announcement would be worse than a missing one.
+    """
+    url = f"{KOOK_API_BASE}/{path.lstrip('/')}"
+    for attempt in range(2):
+        try:
+            resp = await http.post(url, json=payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"KOOK POST {path} failed ({label}): {type(exc).__name__}: {exc}", flush=True)
+            return None
+        status = getattr(resp, "status_code", 200)
+        if status == 429 and attempt == 0:
+            await asyncio.sleep(min(5.0, RETRY_BASE_DELAY))
+            continue
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict) and body.get("code") == 0:
+            return body
+        detail = f"code={body.get('code')} msg={body.get('message', '')}" if isinstance(body, dict) else "no JSON body"
+        print(f"KOOK POST {path} rejected ({label}): http={status} {detail}", flush=True)
+        return None
+    return None
+
+
+VOTE_STALE_TEXT = "这张投票卡已经失效（投票结束了，或机器人重启过）。想再投就 @我 重新推荐一次。"
+
+
+class VoteCoordinator:
+    """The group votes of one bot process: card out, clicks in, result announced and recorded.
+
+    Votes live in memory only, so an Actions hand-over or restart drops the open ones. To keep
+    that rare, no vote opens when it could not close before this run's deadline.
+    """
+
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        seconds: float = VOTE_SECONDS_DEFAULT,
+        quorum: int = 0,
+        runtime_deadline: float | None = None,
+        clock=time.time,
+    ) -> None:
+        self.http = http
+        self.seconds = max(0.0, float(seconds))
+        self.quorum = max(0, int(quorum))
+        self.runtime_deadline = runtime_deadline
+        self.clock = clock
+        self.book = VoteBook()
+        self._timers: dict[str, asyncio.Task] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    @property
+    def enabled(self) -> bool:
+        return self.seconds > 0
+
+    async def start(self, channel_id: str, offer: dict[str, Any]) -> VoteRound | None:
+        """Send a vote card under the list just shown in ``channel_id``; None when no vote opened."""
+        if not self.enabled:
+            return None
+        candidates = [g for g in offer.get("candidates") or [] if isinstance(g, dict) and g.get("appid") is not None]
+        candidates = candidates[:VOTE_MAX_CANDIDATES]
+        if len(candidates) < VOTE_MIN_CANDIDATES:
+            return None
+        previous = self.book.current(channel_id)
+        if previous is not None:  # a new list replaces the one being voted on
+            self._close_in_background(previous.vote_id, "superseded")
+        now = self.clock()
+        if self.runtime_deadline is not None and now + self.seconds + VOTE_HANDOVER_MARGIN > self.runtime_deadline:
+            print(f"Vote skipped channel={channel_id}: this run hands over before a {self.seconds:.0f}s vote could close", flush=True)
+            return None
+        quorum = self.quorum or max(2, int(offer.get("party_size") or 4))
+        rnd = self.book.open(
+            channel_id,
+            str(offer.get("scope") or ""),
+            candidates,
+            now=now,
+            seconds=self.seconds,
+            quorum=quorum,
+            action=str(offer.get("action") or "recommend"),
+            query=offer.get("query") or {},
+        )
+        card = render.vote_card(rnd.vote_id, rnd.candidates, closes_at=rnd.closes_at, quorum=quorum)
+        body = await _kook_post(
+            self.http,
+            "message/create",
+            {"type": 10, "target_id": channel_id, "content": json.dumps(card, ensure_ascii=False)},
+            label=f"vote card {rnd.vote_id}",
+        )
+        msg_id = str(((body or {}).get("data") or {}).get("msg_id") or "")
+        if not msg_id:
+            self.book.discard(rnd.vote_id)
+            print(f"Vote card not sent channel={channel_id}; the plain-text list stands on its own", flush=True)
+            return None
+        rnd.msg_id = msg_id
+        if not rnd.closed:
+            self._timers[rnd.vote_id] = asyncio.create_task(self._close_when_due(rnd.vote_id))
+        print(f"Vote {rnd.vote_id} open channel={channel_id} games={len(rnd.candidates)} quorum={quorum} msg_id={msg_id}", flush=True)
+        return rnd
+
+    async def handle_click(self, click: dict[str, Any]) -> str:
+        """Count one button click (from parse_button_click). Returns what happened, for logs and tests."""
+        parsed = render.decode_vote_value(click.get("value"))
+        if parsed is None or click.get("is_bot"):
+            return "ignored"
+        vote_id, appid = parsed
+        user_id = str(click.get("user_id") or "")
+        rnd = self.book.get(vote_id)
+        if rnd is None:
+            channel = str(click.get("channel_id") or "")
+            if channel and user_id:
+                await self._tell(channel, user_id, VOTE_STALE_TEXT)
+            return "stale"
+        outcome = rnd.cast(user_id, appid)
+        if outcome in {"invalid", "closed"}:
+            return outcome
+        if rnd.quorum_reached():
+            self._close_in_background(vote_id, "quorum")
+            return "quorum"
+        title = render.fmt_title((rnd.game(appid) or {}).get("name") or f"AppID {appid}")
+        progress = f"（{len(rnd.ballots)}/{rnd.quorum} 人已投）"
+        text = {
+            "new": f"🗳️ 你投给了 {title}{progress}，改主意直接点别的。",
+            "changed": f"🗳️ 已改投 {title}{progress}。",
+            "same": f"🗳️ 你已经投过 {title} 啦{progress}。",
+        }[outcome]
+        await self._tell(rnd.channel_id, user_id, text)
+        return outcome
+
+    async def close(self, vote_id: str, reason: str) -> VoteRound | None:
+        rnd = self._finish(vote_id, reason)
+        if rnd is not None:
+            await self._finalize(rnd)
+        return rnd
+
+    async def shutdown(self, grace: float = 5.0) -> None:
+        """Stop the timers and let close-outs already under way finish. Open votes are dropped."""
+        timers = list(self._timers.values())
+        self._timers.clear()
+        for task in timers:
+            task.cancel()
+        await asyncio.gather(*timers, return_exceptions=True)
+        pending = [t for t in self._tasks if not t.done()]
+        if pending:
+            _, unfinished = await asyncio.wait(pending, timeout=grace)
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
+        if self.book.rounds:
+            print(f"Dropping {len(self.book.rounds)} open vote(s): votes do not survive a hand-over", flush=True)
+
+    def _finish(self, vote_id: str, reason: str) -> VoteRound | None:
+        rnd = self.book.finish(vote_id, reason, self.clock())
+        timer = self._timers.pop(vote_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+        return rnd
+
+    def _close_in_background(self, vote_id: str, reason: str) -> None:
+        # Closed at once so no later click counts; the API calls and the log write then run
+        # beside the gateway loop instead of holding it up.
+        rnd = self._finish(vote_id, reason)
+        if rnd is not None:
+            task = asyncio.create_task(self._finalize(rnd))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _close_when_due(self, vote_id: str) -> None:
+        rnd = self.book.get(vote_id)
+        if rnd is None:
+            return
+        await asyncio.sleep(max(0.0, rnd.closes_at - self.clock()))
+        await self.close(vote_id, "timeout")
+
+    async def _finalize(self, rnd: VoteRound) -> None:
+        result = rnd.result
+        if result is None:
+            return
+        winner = rnd.winner()
+        if rnd.msg_id:
+            card = render.vote_closed_card(
+                rnd.candidates,
+                result.counts,
+                winner_index=result.winner_index,
+                voters=result.voters,
+                reason=result.reason,
+                tie=result.tie,
+            )
+            await _kook_post(
+                self.http,
+                "message/update",
+                {"msg_id": rnd.msg_id, "content": json.dumps(card, ensure_ascii=False)},
+                label=f"vote {rnd.vote_id} close",
+            )
+        if winner is not None and result.winner_index is not None:
+            payload = {
+                "type": 9,
+                "target_id": rnd.channel_id,
+                "content": render.vote_result_markdown(winner, result.counts[result.winner_index], result.voters, tie=result.tie),
+            }
+            if rnd.msg_id:
+                payload["quote"] = rnd.msg_id
+            await _kook_post(self.http, "message/create", payload, label=f"vote {rnd.vote_id} result")
+        try:
+            await asyncio.to_thread(server.record_vote_result, rnd.log_entry(), rnd.scope, (winner or {}).get("name", ""))
+        except Exception as exc:
+            print(f"Vote record failed vote={rnd.vote_id}: {type(exc).__name__}: {exc}", flush=True)
+        print(
+            f"Vote {rnd.vote_id} closed ({result.reason}) channel={rnd.channel_id} "
+            f"counts={result.counts} winner={(winner or {}).get('appid')}",
+            flush=True,
+        )
+
+    async def _tell(self, channel_id: str, user_id: str, text: str) -> None:
+        """A temporary message only ``user_id`` sees (temp_target_id; KOOK keeps these out of the daily quota)."""
+        await _kook_post(
+            self.http,
+            "message/create",
+            {"type": 9, "target_id": channel_id, "content": text, "temp_target_id": user_id},
+            label=f"vote ack {user_id}",
+        )
+
+
 async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
     """Connect to KOOK WebSocket gateway with automatic reconnection + gentle REST fallback."""
     import websockets
@@ -884,6 +1385,10 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
         print(f"KOOK bot authenticated: {bot_name} (id={bot_id})", flush=True)
 
         session = KookBotSession(bot_name=bot_name)
+        vote_seconds, vote_quorum = vote_settings()
+        votes = VoteCoordinator(http, seconds=vote_seconds, quorum=vote_quorum, runtime_deadline=deadline)
+        if votes.enabled:
+            print(f"Group vote on: {vote_seconds:.0f}s window, quorum={vote_quorum or 'party size'}", flush=True)
         seen_msg_ids: set[str] = set()
         max_message_age_seconds = int(os.getenv("KOOK_MAX_MESSAGE_AGE_SECONDS", "900"))
         catchup_seconds = float(os.getenv("KOOK_CATCHUP_SECONDS", str(STARTUP_CATCHUP_SECONDS)))
@@ -970,7 +1475,9 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
             else:
                 scope_key = f"channel:{channel_id}"
             try:
-                reply = await asyncio.to_thread(session.handle_message, channel_id, content, is_mentioned, scope_key)
+                reply, vote_offer = await asyncio.to_thread(
+                    session.handle_message_with_vote, channel_id, content, is_mentioned, scope_key
+                )
             except Exception as exc:
                 print(f"Handle message error msg_id={msg_id} channel={channel_id}: {type(exc).__name__}: {exc}", flush=True)
                 return
@@ -978,10 +1485,12 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                 return
             endpoint = f"{KOOK_API_BASE}/direct-message/create" if is_dm else f"{KOOK_API_BASE}/message/create"
             chunks = split_reply_chunks(reply)
+            delivered = bool(chunks)
             for index, chunk in enumerate(chunks, 1):
                 payload = {"type": 9, "target_id": channel_id, "content": chunk}
                 if index == 1:
                     payload["quote"] = msg_id
+                chunk_ok = False
                 for send_attempt in range(2):
                     try:
                         resp = await http.post(endpoint, json=payload)
@@ -998,11 +1507,20 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                         if getattr(resp, "status_code", 200) == 429 and send_attempt == 0:
                             await asyncio.sleep(min(5.0, RETRY_BASE_DELAY))
                             continue
+                        chunk_ok = code == 0
                         break
                     except Exception as exc:
                         print(f"Reply failed {index}/{len(chunks)} msg_id={msg_id}: {exc}", flush=True)
                         if send_attempt == 0:
                             await asyncio.sleep(min(2.0, RETRY_BASE_DELAY))
+                delivered = delivered and chunk_ok
+            # Group vote: channels only, and only under a list that actually reached the channel.
+            # If the card cannot be sent, the plain-text list above is the whole reply, as before.
+            if vote_offer and delivered and not is_dm:
+                try:
+                    await votes.start(channel_id, vote_offer)
+                except Exception as exc:
+                    print(f"Vote start error channel={channel_id}: {type(exc).__name__}: {exc}", flush=True)
 
         async def poll_channels():
             while time.time() < deadline:
@@ -1134,7 +1652,17 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                                 elif sig == 0:
                                     sn = max(sn, int(packet.get("sn") or 0))
                                     d = packet.get("d") or {}
-                                    if d.get("type") == 255 or d.get("channel_type") not in {"GROUP", "PERSON"}:
+                                    if d.get("type") == 255:
+                                        # System events: only vote-card button clicks matter here.
+                                        click = parse_button_click(d)
+                                        if click is not None:
+                                            try:
+                                                outcome = await votes.handle_click(click)
+                                                print(f"Vote click user={click['user_id']} value={click['value']} -> {outcome}", flush=True)
+                                            except Exception as exc:
+                                                print(f"Vote click error: {type(exc).__name__}: {exc}", flush=True)
+                                        continue
+                                    if d.get("channel_type") not in {"GROUP", "PERSON"}:
                                         continue
                                     extra_author = d.get("extra", {}).get("author", {}) or {}
                                     content = str(d.get("content") or "")
@@ -1189,6 +1717,7 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
             poll_task.cancel()
             refresh_task.cancel()
             await asyncio.gather(poll_task, refresh_task, return_exceptions=True)
+            await votes.shutdown()
 
 
 def main() -> None:

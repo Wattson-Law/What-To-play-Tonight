@@ -1,4 +1,10 @@
-"""Zero-config cloud persistence for played / disliked / wishlist logs via a dedicated GitHub branch."""
+"""Zero-config cloud persistence for each group's play log via a dedicated GitHub branch.
+
+Every scope (a KOOK server, a channel or a DM) keeps one record per game: played,
+avoided, wishlist, or picked (the game won a KOOK group vote). Next to the records
+sits a capped ``vote_log`` with one entry per group vote, picked or not, which is
+the raw data for judging recommendation quality later (pick rate, which rank won).
+"""
 from __future__ import annotations
 
 import base64
@@ -14,6 +20,22 @@ DEFAULT_STATE_REPO = "Wattson-Law/What-To-play-Tonight"
 DEFAULT_STATE_BRANCH = "bot-state"
 DEFAULT_STATE_PATH = "state/user_log.json"
 
+RECORD_STATUSES = ("played", "avoided", "wishlist", "picked")
+# Statuses that keep a game out of later recommendations. "picked" is deliberately not one:
+# winning a vote means the group wants the game, not that it should never come up again.
+EXCLUDING_STATUSES = frozenset({"played", "avoided"})
+VOTE_LOG_LIMIT = 200  # newest group votes kept per scope
+_PICK_FIELDS = ("rank", "votes", "voters", "candidates")
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value if value is not None else "").strip()
+    return int(text) if text.lstrip("-").isdigit() else None
+
 
 def _clean_record(rec: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(rec, dict):
@@ -22,15 +44,79 @@ def _clean_record(rec: dict[str, Any]) -> dict[str, Any] | None:
     if raw_id is None or not str(raw_id).strip().isdigit():
         return None
     status = str(rec.get("status") or "").strip()
-    if status not in {"played", "avoided", "wishlist"}:
+    if status not in RECORD_STATUSES:
         return None
-    return {
+    out: dict[str, Any] = {
         "appid": int(raw_id),
         "status": status,
         "name": str(rec.get("name") or "").strip(),
         "note": str(rec.get("note") or "").strip(),
         "updated_at": float(rec.get("updated_at") or 0.0),
     }
+    if status == "picked":
+        for key in _PICK_FIELDS:
+            value = _as_int(rec.get(key))
+            if value is not None:
+                out[key] = value
+        vote_id = str(rec.get("vote_id") or "").strip()
+        if vote_id:
+            out["vote_id"] = vote_id
+    return out
+
+
+def _clean_vote(entry: Any) -> dict[str, Any] | None:
+    """One group vote as stored in ``vote_log``; the rank is always derived from the winner's position."""
+    if not isinstance(entry, dict):
+        return None
+    vote_id = str(entry.get("id") or "").strip()
+    try:
+        at = float(entry.get("at"))
+    except (TypeError, ValueError):
+        return None
+    raw_candidates = entry.get("candidates")
+    candidates = [aid for aid in (_as_int(x) for x in (raw_candidates if isinstance(raw_candidates, list) else [])) if aid]
+    if not vote_id or not candidates:
+        return None
+    raw_counts = entry.get("counts") if isinstance(entry.get("counts"), list) else []
+    counts = [max(0, _as_int(x) or 0) for x in raw_counts[: len(candidates)]]
+    counts += [0] * (len(candidates) - len(counts))
+    winner = _as_int(entry.get("winner"))
+    if winner not in candidates:
+        winner = None
+    try:
+        opened_at = float(entry.get("opened_at") or at)
+    except (TypeError, ValueError):
+        opened_at = at
+    raw_query = entry.get("query") if isinstance(entry.get("query"), dict) else {}
+    query = {
+        str(k): v for k, v in raw_query.items() if v is None or isinstance(v, (str, int, float, bool))
+    }
+    return {
+        "id": vote_id,
+        "at": at,
+        "opened_at": opened_at,
+        "action": str(entry.get("action") or "recommend"),
+        "reason": str(entry.get("reason") or ""),
+        "candidates": candidates,
+        "counts": counts,
+        "voters": max(0, _as_int(entry.get("voters")) or 0),
+        "winner": winner,
+        "rank": candidates.index(winner) + 1 if winner is not None else None,
+        "tie": bool(entry.get("tie")) and winner is not None,
+        "query": query,
+    }
+
+
+def _clean_vote_log(*sources: Any, limit: int = VOTE_LOG_LIMIT) -> list[dict[str, Any]]:
+    """Clean, de-duplicate by vote id (later sources win) and keep the newest ``limit`` entries."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for items in sources:
+        for item in items if isinstance(items, list) else []:
+            cleaned = _clean_vote(item)
+            if cleaned is not None:
+                by_id[cleaned["id"]] = cleaned
+    ordered = sorted(by_id.values(), key=lambda v: (v["at"], v["id"]))
+    return ordered[-max(0, int(limit)) :] if limit else []
 
 
 def normalize_state(raw: Any) -> dict[str, Any]:
@@ -61,6 +147,7 @@ def normalize_state(raw: Any) -> dict[str, Any]:
             out["scopes"][str(scope_name)] = {
                 "records": sorted(by_id.values(), key=lambda x: (x["updated_at"], x["appid"])),
                 "deleted": deleted,
+                "vote_log": _clean_vote_log(bucket.get("vote_log")),
             }
 
     # Back-compat with legacy top-level "records" when "default" scope is absent
@@ -77,6 +164,7 @@ def normalize_state(raw: Any) -> dict[str, Any]:
             out["scopes"]["default"] = {
                 "records": sorted(by_id.values(), key=lambda x: (x["updated_at"], x["appid"])),
                 "deleted": {},
+                "vote_log": [],
             }
 
     return out
@@ -90,8 +178,8 @@ def merge_state_payloads(remote_raw: Any, local_raw: Any) -> dict[str, Any]:
     merged_scopes: dict[str, Any] = {}
 
     for scope in sorted(all_scopes):
-        r_bucket = remote["scopes"].get(scope) or {"records": [], "deleted": {}}
-        l_bucket = local["scopes"].get(scope) or {"records": [], "deleted": {}}
+        r_bucket = remote["scopes"].get(scope) or {"records": [], "deleted": {}, "vote_log": []}
+        l_bucket = local["scopes"].get(scope) or {"records": [], "deleted": {}, "vote_log": []}
 
         deleted: dict[str, float] = {}
         for src_del in (r_bucket.get("deleted") or {}, l_bucket.get("deleted") or {}):
@@ -117,9 +205,60 @@ def merge_state_payloads(remote_raw: Any, local_raw: Any) -> dict[str, Any]:
             if deleted.get(str(aid), 0.0) <= float(rec.get("updated_at") or 0.0)
         ]
         final_records.sort(key=lambda x: (float(x.get("updated_at") or 0.0), int(x["appid"])))
-        merged_scopes[scope] = {"records": final_records, "deleted": deleted}
+        merged_scopes[scope] = {
+            "records": final_records,
+            "deleted": deleted,
+            # Votes are append-only facts, so a union by vote id never loses one.
+            "vote_log": _clean_vote_log(r_bucket.get("vote_log"), l_bucket.get("vote_log")),
+        }
 
     return {"version": 2, "scopes": merged_scopes}
+
+
+def apply_vote_result(
+    state: dict[str, Any],
+    scope: str,
+    entry: dict[str, Any],
+    *,
+    winner_name: str = "",
+    limit: int = VOTE_LOG_LIMIT,
+) -> dict[str, Any]:
+    """Record one finished group vote in a normalized v2 ``state`` (mutated in place).
+
+    Every vote lands in the scope's ``vote_log``. A winner also becomes the scope's
+    ``picked`` record for that game: it replaces a wishlist or an older pick, never a
+    played/avoided record (those carry an exclusion the group asked for), and unlike
+    them it keeps the game in later recommendations.
+    """
+    cleaned = _clean_vote(entry)
+    if cleaned is None:
+        return {"logged": False, "picked": None}
+    bucket = state.setdefault("scopes", {}).setdefault(scope or "default", {"records": [], "deleted": {}, "vote_log": []})
+    bucket["vote_log"] = _clean_vote_log(bucket.get("vote_log"), [cleaned], limit=limit)
+
+    winner = cleaned["winner"]
+    if winner is None:
+        return {"logged": True, "picked": None}
+    records = [r for r in bucket.get("records") or [] if isinstance(r, dict)]
+    current = next((r for r in records if _as_int(r.get("appid")) == winner), None)
+    if current is not None and current.get("status") in EXCLUDING_STATUSES:
+        return {"logged": True, "picked": None, "kept_status": current.get("status")}
+    name = str(winner_name or "").strip() or str((current or {}).get("name") or "").strip()
+    picked = {
+        "appid": winner,
+        "status": "picked",
+        "name": name,
+        "note": "群投票选中",
+        "updated_at": cleaned["at"],
+        "rank": cleaned["rank"],
+        "votes": cleaned["counts"][cleaned["rank"] - 1],
+        "voters": cleaned["voters"],
+        "candidates": len(cleaned["candidates"]),
+        "vote_id": cleaned["id"],
+    }
+    bucket["records"] = [r for r in records if _as_int(r.get("appid")) != winner] + [picked]
+    bucket.setdefault("deleted", {}).pop(str(winner), None)
+    return {"logged": True, "picked": winner}
 
 
 class GitHubStateStore:

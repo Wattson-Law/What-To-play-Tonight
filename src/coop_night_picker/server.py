@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +39,9 @@ CLOUD_DB_URL = os.getenv(
 CLOUD_CACHE_PATH = Path(tempfile.gettempdir()) / "coop-night-picker-cloud-games.sqlite"
 _CLOUD_ETAG: str | None = None
 _LAST_CLOUD_CHECK_AT: float = 0.0
+# The KOOK bot writes the play log from worker threads (replies) and from vote timers;
+# every read-modify-write of the log file holds this lock so no update is lost.
+_LOG_LOCK = threading.RLock()
 
 if FastMCP is not None:
     mcp = FastMCP("今晚玩什么 (coop-night-picker)")
@@ -77,10 +81,11 @@ def _records(log: dict, scope: str = "default") -> list[dict]:
 
 
 def _excluded(log: dict, scope: str = "default") -> set[int]:
+    # Only played/avoided exclude; wishlist and picked (won a group vote) stay recommendable.
     return {
         int(r["appid"])
         for r in _records(log, scope=scope)
-        if r.get("status") in {"played", "avoided"} and str(r.get("appid", "")).isdigit()
+        if r.get("status") in state_store.EXCLUDING_STATUSES and str(r.get("appid", "")).isdigit()
     }
 
 
@@ -127,9 +132,10 @@ def sync_cloud_user_log() -> bool:
     remote = store.pull()
     if remote is None:
         return False
-    local = _load_log()
-    merged = state_store.merge_state_payloads(remote, local)
-    _save_log(merged, sync_cloud=False)
+    with _LOG_LOCK:
+        local = _load_log()
+        merged = state_store.merge_state_payloads(remote, local)
+        _save_log(merged, sync_cloud=False)
     return True
 
 
@@ -632,21 +638,22 @@ def log_play(
     scope_key = scope or "default"
     game_name = str(name or "").strip() or _lookup_game_name(aid)
     now_ts = time.time()
-    log = _load_log()
-    bucket = log["scopes"].setdefault(scope_key, {"records": [], "deleted": {}})
-    records = [r for r in bucket.get("records", []) if int(r.get("appid", 0)) != aid]
-    records.append(
-        {
-            "appid": aid,
-            "status": status,
-            "name": game_name,
-            "note": str(note or "").strip(),
-            "updated_at": now_ts,
-        }
-    )
-    bucket["records"] = records
-    bucket.setdefault("deleted", {}).pop(str(aid), None)
-    _save_log(log)
+    with _LOG_LOCK:
+        log = _load_log()
+        bucket = log["scopes"].setdefault(scope_key, {"records": [], "deleted": {}})
+        records = [r for r in bucket.get("records", []) if int(r.get("appid", 0)) != aid]
+        records.append(
+            {
+                "appid": aid,
+                "status": status,
+                "name": game_name,
+                "note": str(note or "").strip(),
+                "updated_at": now_ts,
+            }
+        )
+        bucket["records"] = records
+        bucket.setdefault("deleted", {}).pop(str(aid), None)
+        _save_log(log)
     return {
         "status": "saved",
         "appid": aid,
@@ -662,15 +669,16 @@ def unlog_play(appid: int, scope: str = "default") -> dict:
     """撤销一条玩过/避雷/想玩记录，该游戏会重新进入推荐。"""
     aid = int(appid)
     scope_key = scope or "default"
-    log = _load_log()
-    bucket = log["scopes"].setdefault(scope_key, {"records": [], "deleted": {}})
-    before = bucket.get("records", [])
-    removed = [r for r in before if int(r.get("appid", 0)) == aid]
-    if not removed:
-        return {"status": "not_found", "appid": aid, "scope": scope_key}
-    bucket["records"] = [r for r in before if int(r.get("appid", 0)) != aid]
-    bucket.setdefault("deleted", {})[str(aid)] = time.time()
-    _save_log(log)
+    with _LOG_LOCK:
+        log = _load_log()
+        bucket = log["scopes"].setdefault(scope_key, {"records": [], "deleted": {}})
+        before = bucket.get("records", [])
+        removed = [r for r in before if int(r.get("appid", 0)) == aid]
+        if not removed:
+            return {"status": "not_found", "appid": aid, "scope": scope_key}
+        bucket["records"] = [r for r in before if int(r.get("appid", 0)) != aid]
+        bucket.setdefault("deleted", {})[str(aid)] = time.time()
+        _save_log(log)
     return {
         "status": "removed",
         "appid": aid,
@@ -689,6 +697,21 @@ def list_play_log(scope: str = "default") -> dict:
         reverse=True,
     )
     return {"status": "ok", "scope": scope_key, "records": records}
+
+
+def record_vote_result(entry: dict, scope: str = "default", winner_name: str = "") -> dict:
+    """Store a finished KOOK group vote (bot only, not an MCP tool).
+
+    The vote goes to the scope's ``vote_log``; a winner becomes a ``picked`` record,
+    which stays in later recommendations. See ``state_store.apply_vote_result``.
+    """
+    scope_key = scope or "default"
+    with _LOG_LOCK:
+        log = _load_log()
+        outcome = state_store.apply_vote_result(log, scope_key, entry, winner_name=winner_name)
+        if outcome.get("logged"):
+            _save_log(log)
+    return {"scope": scope_key, **outcome}
 
 
 def discover_potential_demos(
