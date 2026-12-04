@@ -283,6 +283,7 @@ def _format_game(game, conn=None):
         "max_players": game.get("max_players"),
         "online_coop": bool(game.get("online_coop", True)),
         "local_coop": bool(game.get("local_coop")),
+        "remote_play": bool(game.get("remote_play")),
         "short_desc": game.get("short_desc") or "",
         "short_desc_zh": game.get("short_desc_zh") or "",
         "tags": engine.tags_of(game),

@@ -71,7 +71,11 @@ def price_badge(game: dict) -> str:
         return "`免费`"
     if game.get("price_cny"):
         badge = f"`¥{float(game['price_cny']):g}`"
-        return badge + " `含Demo`" if game.get("has_demo") else badge
+        if game.get("has_demo"):
+            badge += " `含Demo`"
+        if engine.one_copy_for_all(game):
+            badge += " `一人买全员玩`"
+        return badge
     if game.get("has_demo"):
         return "`免费Demo`"
     return "`待定`"
@@ -298,6 +302,8 @@ def game_card_markdown(card: dict) -> str:
         f"**🎮 {fmt_title(card['name'])}**  {' · '.join(meta)}  `AppID: {card['appid']}`",
         f"📊 {review_line}",
     ]
+    if engine.one_copy_for_all(card):
+        lines.append("🖥️ 支持 Steam 远程同乐：一人拥有即可，好友免费串流加入")
     early = []
     if card.get("current_players"):
         early.append(f"在线 **{card['current_players']}** 人")

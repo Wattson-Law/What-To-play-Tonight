@@ -52,6 +52,11 @@ W_PLAYERS_FIT = 3.0
 W_SESSION = 5.0
 W_FREE = 2.0
 W_CHEAP = 1.0
+# Steam Remote Play Together: the host owns the game and friends stream in for free.
+# Worth more when the group asked for a tight budget, yet a cheap one-copy game only
+# ties a free game (W_CHEAP + W_ONE_COPY_TIGHT == W_FREE), never beats it.
+W_ONE_COPY = 0.5
+W_ONE_COPY_TIGHT = 1.0
 W_FRESH = 2.0
 FRESH_DAYS = 90
 
@@ -144,6 +149,14 @@ def _price(game: dict) -> float | None:
         return float(raw)
     except (TypeError, ValueError):
         return None
+
+
+def one_copy_for_all(game: dict) -> bool:
+    """A paid game with Steam Remote Play Together: one copy on the host's account covers the whole group."""
+    if not game.get("remote_play") or game.get("is_free"):
+        return False
+    price = _price(game)
+    return price is not None and price > 0
 
 
 def normalize_session(value: Any) -> str | None:
@@ -338,8 +351,12 @@ def fit(game: dict, criteria: Criteria) -> tuple[float, list[str]]:
     elif game.get("is_free"):
         points += W_FREE
         reasons.append("免费")
-    elif price is not None and 0 < price < 50:
-        points += W_CHEAP
+    else:
+        if price is not None and 0 < price < 50:
+            points += W_CHEAP
+        if one_copy_for_all(game):
+            points += W_ONE_COPY_TIGHT if criteria.budget == "under_50" else W_ONE_COPY
+            reasons.append("一人买全员玩")
 
     age = game.get("release_age_days")
     if age not in (None, "") and 0 <= int(age) <= FRESH_DAYS:

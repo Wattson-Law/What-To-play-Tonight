@@ -138,6 +138,31 @@ class TonightFitEngineTest(unittest.TestCase):
         proven = _game(positive_pct=95.0, total_reviews=5000, review_score=9)
         self.assertLess(engine.quality(tiny), engine.quality(proven))
 
+    def test_remote_play_lets_one_copy_serve_the_group(self):
+        any_budget, tight = engine.Criteria.build(), engine.Criteria.build(budget="under_50")
+        pricey, pricey_shared = _game(price_cny=68.0), _game(price_cny=68.0, remote_play=1)
+        score, reasons = engine.fit(pricey_shared, any_budget)
+        self.assertAlmostEqual(score - engine.fit(pricey, any_budget)[0], engine.W_ONE_COPY)
+        self.assertIn("一人买全员玩", reasons)
+        self.assertNotIn("一人买全员玩", engine.fit(pricey, any_budget)[1])
+
+        cheap, cheap_shared = _game(price_cny=38.0), _game(price_cny=38.0, remote_play=1)
+        gain = engine.fit(cheap_shared, tight)[0] - engine.fit(cheap, tight)[0]
+        self.assertAlmostEqual(gain, engine.W_ONE_COPY_TIGHT, msg="a tight budget makes the shared copy count more")
+        free = _game(is_free=1, price_cny=0.0)
+        self.assertLessEqual(engine.fit(cheap_shared, tight)[0], engine.fit(free, tight)[0], "never beats a free game")
+
+    def test_remote_play_only_counts_when_someone_has_to_pay(self):
+        free = _game(is_free=1, price_cny=0.0, remote_play=1)
+        self.assertFalse(engine.one_copy_for_all(free))
+        self.assertNotIn("一人买全员玩", engine.fit(free, engine.Criteria.build())[1])
+        self.assertEqual(render.price_badge(free), "`免费`")
+        # A free Demo already answers the cost question, so no extra points, but the badge still informs the group.
+        demo = _game(has_demo=1, price_cny=68.0, remote_play=1)
+        self.assertNotIn("一人买全员玩", engine.fit(demo, engine.Criteria.build())[1])
+        self.assertEqual(render.price_badge(demo), "`¥68` `含Demo` `一人买全员玩`")
+        self.assertFalse(engine.one_copy_for_all(_game(price_cny=None, remote_play=1)), "unknown price: nothing to buy yet")
+
 
 class CommunityReviewTest(unittest.TestCase):
     def test_parse_community_reviews_extracts_cards_for_this_app_only(self):
@@ -395,6 +420,7 @@ class RecommendationSurfaceTest(unittest.TestCase):
                 "name": "Fart Party",
                 "online_coop": 1,
                 "price_cny": 28.0,
+                "remote_play": 1,
                 "max_players": 4,
                 "review_score": 8,
                 "review_tier_zh": REVIEW_TIERS[8]["zh"],
@@ -477,7 +503,11 @@ class RecommendationSurfaceTest(unittest.TestCase):
         self.assertEqual(res["meta"]["snapshot"]["review_source"], "community")
         self.assertEqual(res["recommended"][0]["curators"], ["游饼", "UP鉴游组"])
         self.assertEqual(res["recommended"][0]["curator_count"], 2)
+        self.assertTrue(res["recommended"][0]["remote_play"])
+        self.assertIn("一人买全员玩", res["recommended"][0]["fit_reasons"])
+        self.assertFalse(res["recommended"][1]["remote_play"])
         md = res["markdown_preview"]
+        self.assertIn("`¥28` `一人买全员玩`", md)
         self.assertIn("数据 12-04 更新", md)
         self.assertIn("四个人联机互坑笑到肚子疼", md, "player quote with a co-op angle is shown first")
         self.assertIn("掉线/网络问题(3条提及)", md)
@@ -491,6 +521,7 @@ class RecommendationSurfaceTest(unittest.TestCase):
         md = render.game_card_markdown(card)
         self.assertIn("> 💬 四个人联机互坑笑到肚子疼", md)
         self.assertIn("> 🏅 游饼：放屁互坑笑死", md)
+        self.assertIn("🖥️ 支持 Steam 远程同乐：一人拥有即可，好友免费串流加入", md)
         self.assertIn("https://store.steampowered.com/app/10/", md)
 
 

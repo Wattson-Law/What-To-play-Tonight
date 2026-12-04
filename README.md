@@ -35,6 +35,7 @@
 | 合作 vs 纯对战 | 前 6 标签含合作 +2；前 8 标签全是对战竞技、没有合作 −6 |
 | 人数 / 时长 | 支持人数够 +3；`短局` 偏好派对/休闲、压生存建造开放世界（±5），`不限时` 反之 |
 | 价格 / 新鲜度 | 免费或可试玩 +2、50 元内 +1、90 天内新作 +2 |
+| 一人买全员玩 | 付费游戏支持 Steam 远程同乐（只需房主拥有，好友免费串流加入）+0.5，预算选「50 元以内」时 +1；50 元内的这类游戏最多和免费游戏打平。价格旁显示 `一人买全员玩` |
 
 筛选（恐怖/预算/人数/模式/标签）、配对去重（本体与 Demo 只出一个）、排序都只在 `engine.py` 一处实现，快照、实时回退、Demo 雷达共用。
 
@@ -58,7 +59,7 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 
 `python -m coop_night_picker.server`（FastMCP）
 
-- `recommend_coop_games(horror, budget, players, mode, session_duration, tag, confirmed, limit_per_tier)`：按 9 档评价分组、档内按今晚适配度排序 + 避雷榜（同样满足筛选条件、最容易踩的 3 款）+ Markdown 预览；`confirmed=false` 时返回一次性追问（人数/恐怖/预算/时长，自动过滤不可下载游玩的未发售游戏）。`session_duration` 接受 `short|medium|long`，也接受 `短局`、`一两个小时`、`通宵` 等原话；每款带 `fit_score` / `fit_reasons`，`meta.snapshot` 给出快照构建时间与评测来源。
+- `recommend_coop_games(horror, budget, players, mode, session_duration, tag, confirmed, limit_per_tier)`：按 9 档评价分组、档内按今晚适配度排序 + 避雷榜（同样满足筛选条件、最容易踩的 3 款）+ Markdown 预览；`confirmed=false` 时返回一次性追问（人数/恐怖/预算/时长，自动过滤不可下载游玩的未发售游戏）。`session_duration` 接受 `short|medium|long`，也接受 `短局`、`一两个小时`、`通宵` 等原话；每款带 `fit_score` / `fit_reasons` / `remote_play`（是否支持 Steam 远程同乐），`meta.snapshot` 给出快照构建时间与评测来源。
 - `discover_potential_demos(max_age_days, horror, players, mode, tag, min_score, limit)`：发现上线 1–14 天或试玩阶段的高潜力小而美 Demo，附实时在线人数、本体关注数、近 14 天更新次数与质感标记。
 - `get_game_card(appid, include_quotes)`：全语言/简中双轨好评率、人类鉴赏家名单（`feeds` 单列机器榜单）、玩家原话 + 鉴赏家锐评两条证据线、差评原话、避雷原因。
 - `resolve_game(query, limit)`：先本地 SQLite，不足再打 Steam 搜索。
@@ -105,7 +106,7 @@ data/games.sqlite   # 由 CI 生成并提交；本地可缺省
 ```powershell
 python -m pip install -e .
 $env:PYTHONPATH="src"
-python -m unittest discover -s tests -q   # 84 tests
+python -m unittest discover -s tests -q   # 86 tests
 python -m coop_night_picker.server         # MCP
 ```
 
