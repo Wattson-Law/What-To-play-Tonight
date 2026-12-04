@@ -109,6 +109,8 @@ python -m unittest discover -s tests -q   # 84 tests
 python -m coop_night_picker.server         # MCP
 ```
 
+GitHub 上，`.github/workflows/tests.yml` 会在每个 PR，以及改动了代码、脚本、测试或 workflow 的 main 推送上，自动跑同一套测试。
+
 MCP 客户端配置：
 
 ```json
