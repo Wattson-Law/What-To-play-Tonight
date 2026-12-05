@@ -440,3 +440,57 @@ def vote_result_markdown(game: dict, votes: int, voters: int, *, tie: bool = Fal
         f"{head}\n"
         f"已记为本群「选中」，不影响以后的推荐。玩完了发 `玩过 {game['appid']}`，以后就不再推它。"
     )
+
+
+def _pct(rate) -> str:
+    return "—" if rate is None else f"{round(float(rate) * 100)}%"
+
+
+def _num_text(value) -> str:
+    if value is None:
+        return "—"
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+def stats_markdown(stats: dict, *, title: str = "本群推荐统计") -> str:
+    """KMarkdown for stats.compute(): pick rate, rerolls and which rank won, from the group votes."""
+    days = stats.get("days")
+    window = f"近 {days:g} 天" if days else "全部记录"
+    head = f"📊 **{title}（{window}）**"
+    if not stats.get("lists"):
+        return f"{head}\n还没有群投票记录。推荐列表下面会出现投票卡，大家投完就有统计了。"
+    triggers = stats.get("triggers") or {}
+    lines = [
+        head,
+        f"• 开黑 {stats['nights']} 晚，{stats['nights_with_pick']} 晚投出了要玩的游戏（选中率 {_pct(stats.get('night_pick_rate'))}）",
+        (
+            f"• 推荐了 {stats['lists']} 批：新条件 {triggers.get('fresh', 0)} 批，换一批 {triggers.get('reroll', 0)} 次，"
+            f"说不好玩后重推 {triggers.get('feedback', 0)} 次（平均每晚换 {_num_text(stats.get('rerolls_per_night'))} 次）"
+        ),
+    ]
+    if triggers.get("unknown"):
+        lines.append(f"  另有 {triggers['unknown']} 批是早期记录，没区分是不是换一批")
+    picks = stats.get("picks") or 0
+    if picks:
+        lines.append(
+            f"• 选中 {picks} 次：平均看 {_num_text(stats.get('lists_per_pick'))} 批才定下，"
+            f"第一批就选中 {stats.get('first_list_picks', 0)} 次；每批的选中率 {_pct(stats.get('pick_rate'))}"
+        )
+        ranks = stats.get("rank_counts") or {}
+        if ranks:
+            rank_text = " · ".join(f"第{rank}名 {count} 次" for rank, count in ranks.items())
+            lines.append(f"• 胜出名次：{rank_text}（榜首胜出 {_pct(stats.get('top1_share'))}）")
+        top = []
+        for item in stats.get("top_picks") or []:
+            title_text = fmt_title(item.get("name") or f"AppID {item.get('appid')}")
+            top.append(f"{title_text} {item.get('picks')} 次")
+        if top:
+            lines.append(f"• 最常选中：{'、'.join(top)}")
+        lines.append(f"• 选中后标了玩过：{stats.get('picked_then_played', 0)}/{picks}")
+    closed = sum(count for reason, count in (stats.get("reasons") or {}).items() if reason != "superseded")
+    if closed:
+        lines.append(
+            f"• 投完的 {closed} 次里平均 {_num_text(stats.get('avg_voters'))} 人参与；"
+            f"没人投 {stats.get('silent_votes', 0)} 次，平票 {stats.get('ties', 0)} 次"
+        )
+    return "\n".join(lines)

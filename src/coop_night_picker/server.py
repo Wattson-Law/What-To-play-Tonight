@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Literal, Optional
 
-from . import db, engine, extractor, render, state_store
+from . import db, engine, extractor, render, state_store, stats
 from .constants import CURATOR_SOURCES, REVIEW_TIERS
 from .steam_client import SteamClient
 
@@ -714,6 +714,27 @@ def record_vote_result(entry: dict, scope: str = "default", winner_name: str = "
     return {"scope": scope_key, **outcome}
 
 
+def recommendation_stats(scope: str = "default", days: int = 30) -> dict:
+    """推荐质量统计（来自 KOOK 群投票记录）：选中率、换一批次数、看几批才选中、胜出名次分布。
+
+    days=0 统计全部保留的记录；scope="*" 汇总所有分组。
+    """
+    window = max(0, int(days or 0)) or None
+    buckets = _load_log().get("scopes") or {}
+    if scope == "*":
+        chosen = buckets
+    else:
+        scope = scope or "default"
+        chosen = {scope: buckets.get(scope) or {}}
+    result = stats.compute(
+        {key: bucket.get("vote_log") or [] for key, bucket in chosen.items()},
+        {key: bucket.get("records") or [] for key, bucket in chosen.items()},
+        days=window,
+    )
+    title = "全部分组推荐统计" if scope == "*" else "本群推荐统计"
+    return {"status": "ok", "scope": scope, **result, "markdown": render.stats_markdown(result, title=title)}
+
+
 def discover_potential_demos(
     max_age_days: int = 14,
     horror: Literal["none", "mild", "scary", "any"] = "any",
@@ -801,6 +822,7 @@ if mcp is not None:
     log_play = mcp.tool()(log_play)
     unlog_play = mcp.tool()(unlog_play)
     list_play_log = mcp.tool()(list_play_log)
+    recommendation_stats = mcp.tool()(recommendation_stats)
     tonight_playbook = mcp.prompt()(tonight_playbook)
 
 

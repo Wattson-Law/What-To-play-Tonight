@@ -25,6 +25,9 @@ RECORD_STATUSES = ("played", "avoided", "wishlist", "picked")
 # winning a vote means the group wants the game, not that it should never come up again.
 EXCLUDING_STATUSES = frozenset({"played", "avoided"})
 VOTE_LOG_LIMIT = 200  # newest group votes kept per scope
+# What put a voted list on screen: a new request, 换一批, or a new batch after a "不好玩"
+# (see stats.py). Votes logged before this field existed keep "" (unknown).
+VOTE_TRIGGERS = ("fresh", "reroll", "feedback")
 _PICK_FIELDS = ("rank", "votes", "voters", "candidates")
 
 
@@ -91,11 +94,13 @@ def _clean_vote(entry: Any) -> dict[str, Any] | None:
     query = {
         str(k): v for k, v in raw_query.items() if v is None or isinstance(v, (str, int, float, bool))
     }
+    trigger = str(entry.get("trigger") or "").strip()
     return {
         "id": vote_id,
         "at": at,
         "opened_at": opened_at,
         "action": str(entry.get("action") or "recommend"),
+        "trigger": trigger if trigger in VOTE_TRIGGERS else "",
         "reason": str(entry.get("reason") or ""),
         "candidates": candidates,
         "counts": counts,
