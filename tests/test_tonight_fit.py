@@ -390,6 +390,8 @@ class BuildSnapshotCommunityFallbackTest(unittest.TestCase):
         calls = []
 
         def fake_chat(system, user, **kwargs):
+            # The build can wait, so it retries busy (429) replies; the bot cannot.
+            self.assertEqual((kwargs["retries"], kwargs["retry_wait"]), (3, 20.0))
             batch = json.loads(user)
             calls.append(len(batch))
             if len(calls) == 2:

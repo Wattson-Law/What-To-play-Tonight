@@ -87,6 +87,36 @@ class ChatJsonTest(unittest.TestCase):
             self.assertIsNone(llm.chat_json("sys", "user"))
         self.assertTrue(llm.last_error.startswith("ConnectError"), llm.last_error)
 
+    def test_busy_replies_are_retried_with_growing_waits(self):
+        busy = httpx.Response(429, json={"error": {"code": "1305", "message": "该模型当前访问量过大，请您稍后再试"}})
+        replies = [busy, httpx.Response(503, text="down"), completion('{"ok": true}')]
+        with answering(lambda request: replies.pop(0)), mock.patch.object(llm.time, "sleep") as sleep:
+            self.assertEqual(llm.chat_json("sys", "user", retries=3, retry_wait=5.0), {"ok": True})
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5.0, 10.0])
+        self.assertEqual(replies, [])
+
+    def test_retries_stop_at_final_errors_and_at_the_limit(self):
+        sent = []
+
+        def handler(request):
+            sent.append(request)
+            return httpx.Response(401, text="bad key") if len(sent) == 1 else httpx.Response(429, text="busy")
+
+        with answering(handler), mock.patch.object(llm.time, "sleep") as sleep:
+            self.assertIsNone(llm.chat_json("sys", "user", retries=3))  # 401 is final: no retry
+            self.assertEqual((len(sent), sleep.call_count), (1, 0))
+            self.assertIsNone(llm.chat_json("sys", "user", retries=2))  # 429 three times, then give up
+        self.assertEqual(len(sent), 4)
+        self.assertTrue(llm.last_error.startswith("HTTP 429"), llm.last_error)
+        self.assertTrue(llm.last_error.endswith("(after 3 attempts)"), llm.last_error)
+
+    def test_no_retries_by_default(self):
+        sent = []
+        with answering(lambda request: sent.append(request) or httpx.Response(429, text="busy")), mock.patch.object(llm.time, "sleep") as sleep:
+            self.assertIsNone(llm.chat_json("sys", "user"))
+        self.assertEqual((len(sent), sleep.call_count), (1, 0))
+        self.assertEqual(llm.last_error, "HTTP 429 from https://llm.example/v1 (m): busy")
+
     def test_inline_thinking_is_dropped_before_parsing(self):
         reply = '<think>Four players, so {"players": 4}? Check the budget too.</think>\n{"players": 4, "budget": 50}'
         with answering(lambda request: completion(reply)):

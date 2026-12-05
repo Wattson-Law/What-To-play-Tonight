@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +37,9 @@ NOT_CONFIGURED = "no LLM configured (set LLM_API_KEY and LLM_BASE_URL)"
 # Hosts whose models think by default and accept {"thinking": {"type": "disabled"}}
 # (docs.bigmodel.cn, 思考模式; Z.ai is Zhipu's international site).
 NO_THINKING_HOSTS = ("bigmodel.cn", "z.ai")
+# Worth another try: rate limits and overload (Zhipu's free model answers 429, code 1305,
+# "该模型当前访问量过大" when busy) and server errors. Anything else is final.
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 last_error: str = ""
 
 
@@ -74,8 +78,22 @@ def _extract_json(content: str) -> Any:
         return json.loads(m.group(0))
 
 
-def chat_json(system: str, user: str, *, max_tokens: int = 400, timeout: float = 20.0, temperature: float = 0.0) -> Any:
-    """Send one chat turn and parse the reply as JSON. Returns None on any failure."""
+def chat_json(
+    system: str,
+    user: str,
+    *,
+    max_tokens: int = 400,
+    timeout: float = 20.0,
+    temperature: float = 0.0,
+    retries: int = 0,
+    retry_wait: float = 20.0,
+) -> Any:
+    """Send one chat turn and parse the reply as JSON. Returns None on any failure.
+
+    ``retries`` extra attempts follow a retryable failure (network error, 429, 5xx), waiting
+    ``retry_wait`` seconds, then twice that, and so on. The default of 0 suits the bot, which
+    must answer within seconds; the snapshot build can afford to wait.
+    """
     global last_error
     cfg = config()
     if cfg is None or httpx is None:
@@ -90,11 +108,21 @@ def chat_json(system: str, user: str, *, max_tokens: int = 400, timeout: float =
         **_extra_body(cfg["base_url"]),
     }
     where = f"{cfg['base_url']} ({cfg['model']})"
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(f"{cfg['base_url']}/chat/completions", headers=headers, json=body)
-    except Exception as exc:
-        last_error = f"{type(exc).__name__}: {exc}"
+    for attempt in range(max(0, int(retries)) + 1):
+        if attempt:
+            time.sleep(retry_wait * attempt)
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(f"{cfg['base_url']}/chat/completions", headers=headers, json=body)
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+        if resp.status_code not in RETRYABLE_STATUS:
+            break
+        last_error = f"HTTP {resp.status_code} from {where}: {resp.text[:200]}"
+    else:
+        if attempt:
+            last_error = f"{last_error} (after {attempt + 1} attempts)"
         return None
     if resp.status_code != 200:
         last_error = f"HTTP {resp.status_code} from {where}: {resp.text[:200]}"
