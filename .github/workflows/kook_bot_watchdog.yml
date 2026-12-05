@@ -2,7 +2,7 @@ name: KOOK bot watchdog
 
 # Restarts the bot chain whenever a bot run ends without starting the next one: the
 # hand-over step failed, the job timed out, or the runner was lost. Event-driven, because
-# GitHub fires this repository's cron only about once a day; the cron stays as a last resort.
+# GitHub fires this repository's cron only every 5 to 24 hours; the cron stays as a last resort.
 on:
   workflow_run:
     workflows: ["Run KOOK Game Night Bot"]
