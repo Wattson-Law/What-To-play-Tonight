@@ -17,8 +17,9 @@ on:
         description: "Internal: set by the previous run or the watchdog (queues instead of cancelling)"
         required: false
         default: "false"
-  # No schedule: each run starts the next one itself (last step), and kook_bot_watchdog.yml
-  # restarts the chain whenever a run ends without doing so (crash, timeout, lost runner).
+  # No schedule: each run starts the next one itself, from its hand-over step or, if the bot
+  # job ended badly (crash, timeout, lost runner), from its guard job. kook_bot_watchdog.yml
+  # is a last-resort cron on top of that.
 
 permissions:
   actions: write
@@ -84,8 +85,8 @@ jobs:
       - name: Hand over to the next run
         # After a clean finish, and after a crash once the bot had been up for 10 minutes.
         # A bot that fails at startup (e.g. a bad token) must not loop, so it hands over
-        # nothing and the watchdog leaves it alone too. A cancelled run (a push or a manual
-        # run took over) never hands over.
+        # nothing and the guard job below leaves it alone too. A cancelled run (a push or a
+        # manual run took over) never hands over.
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,3 +99,39 @@ jobs:
           fi
           echo "Bot step ${BOT_OUTCOME} after ${up}s; starting the next run."
           gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
+
+  guard:
+    # Covers what the hand-over step above cannot: a lost runner, a job that hit its
+    # timeout, or a hand-over that failed. It runs on a fresh runner whenever the bot job
+    # ends other than cleanly, unless the run was cancelled (taken over or stopped on
+    # purpose), and starts the next run if nothing else did. This lives here because
+    # GitHub does not fire workflow_run for runs started by GITHUB_TOKEN, which is every
+    # hand-over, so a separate watchdog workflow never sees them.
+    needs: kook-bot
+    if: ${{ !cancelled() && needs.kook-bot.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the next run if none is active
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.kook-bot.result }}
+        run: |
+          span=$(gh run view "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --json jobs \
+            --jq '.jobs[] | select(.name == "kook-bot") | "\(.startedAt) \(.completedAt)"')
+          read -r started ended <<< "$span"
+          up=$(( $(date -d "${ended:-now}" +%s) - $(date -d "${started:-now}" +%s) ))
+          echo "Bot job ended ${RESULT} after ${up}s."
+          if [ "$up" -lt 600 ]; then
+            echo "Ended within 10 minutes (startup failure?); not restarting."
+            exit 0
+          fi
+          active=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kook_bot.yml --limit 20 \
+            --json databaseId,status \
+            --jq "[.[] | select(.status != \"completed\" and .databaseId != ${GITHUB_RUN_ID})] | length")
+          if [ "$active" = "0" ]; then
+            echo "No next run; starting one."
+            gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
+          else
+            echo "Next run already active or queued ($active); nothing to do."
+          fi
