@@ -324,6 +324,50 @@ class DemoRadarDbServerAndKookTests(unittest.TestCase):
             self.assertGreater(g["potential_score"], 15.0)
             self.assertEqual(g["is_demo_radar"], 1)
 
+    def test_a_demo_without_a_description_borrows_the_full_games(self):
+        # Steam's appdetails leave short_description empty for many demos; the full game has one.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / "fixture"
+            fixture.mkdir()
+            db_path = root / "games.sqlite"
+
+            def demo(appid, name, fullgame, **extra):
+                return {
+                    "appid": appid,
+                    "name": name,
+                    "type": "demo",
+                    "is_free": True,
+                    "release_date": {"coming_soon": False, "date": "2026 年 11 月 23 日"},
+                    "supported_languages": "简体中文, 英语",
+                    "fullgame": {"appid": fullgame},
+                    "categories": [{"id": 38, "description": "在线合作"}],
+                    **extra,
+                }
+
+            (fixture / "5507070_appdetails.json").write_text(json.dumps(demo(5507070, "RATS!! Demo", 5338640)), encoding="utf-8")
+            (fixture / "5702700_appdetails.json").write_text(
+                json.dumps(demo(5702700, "Boat Trip Demo", 5186840, short_description="Sail through waves of fish.")),
+                encoding="utf-8",
+            )
+            # The full games' entries carry no top-level appid, so they are only looked up, never built.
+            for appid, text in ((5338640, "最多 4 人在线合作，在成千上万只老鼠的围攻下守住农场。"), (5186840, "驾驶小船穿越鱼群的海上肉鸽。")):
+                (fixture / f"{appid}_appdetails.json").write_text(
+                    json.dumps({"success": True, "data": {"type": "game", "short_description": text}}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+            build_snapshot.main(["--limit", "20", "--db", str(db_path), "--offline-fixture", str(fixture)])
+            conn = db.init_db(db_path)
+            rats, boat = db.get_game(conn, 5507070), db.get_game(conn, 5702700)
+            full_games = [db.get_game(conn, 5338640), db.get_game(conn, 5186840)]
+            conn.close()
+
+        self.assertEqual(rats["short_desc"], "最多 4 人在线合作，在成千上万只老鼠的围攻下守住农场。")
+        self.assertEqual(rats["max_players"], 4)
+        self.assertEqual(boat["short_desc"], "Sail through waves of fish.")  # a demo's own description wins
+        self.assertEqual(full_games, [None, None])
+
     def test_server_discover_potential_demos_and_kook_bot_intent(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "games.sqlite"
