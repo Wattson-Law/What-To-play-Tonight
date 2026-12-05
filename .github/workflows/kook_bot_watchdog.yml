@@ -1,0 +1,60 @@
+name: KOOK bot watchdog
+
+# Restarts the bot chain whenever a bot run ends without starting the next one: the
+# hand-over step failed, the job timed out, or the runner was lost. Event-driven, because
+# GitHub fires this repository's cron only every 5 to 24 hours; the cron stays as a last resort.
+on:
+  workflow_run:
+    workflows: ["Run KOOK Game Night Bot"]
+    types: [completed]
+  schedule:
+    - cron: "23,53 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: kook-bot-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restart the bot if no run is active
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BOT_REF: ${{ github.event.repository.default_branch || 'main' }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+          ENDED_AT: ${{ github.event.workflow_run.updated_at }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [ "$EVENT" = "workflow_run" ]; then
+            lasted=$(( $(date -d "$ENDED_AT" +%s) - $(date -d "$STARTED_AT" +%s) ))
+            echo "Bot run ${RUN_URL} ended: ${CONCLUSION} after ${lasted}s"
+            # The bot job times out after 340 min (20400 s); a cancel well short of that
+            # means a push or a manual run took over, or someone stopped the bot on purpose.
+            if [ "$CONCLUSION" = "cancelled" ] && [ "$lasted" -lt 20000 ]; then
+              echo "Cancelled; nothing to do."
+              exit 0
+            fi
+            # Failing within 10 minutes is a startup failure (e.g. a bad token): don't loop.
+            if [ "$CONCLUSION" != "success" ] && [ "$CONCLUSION" != "cancelled" ] && [ "$lasted" -lt 600 ]; then
+              echo "Failed at startup; not restarting."
+              exit 0
+            fi
+            # Give the run's own hand-over a moment to show up in the run list.
+            sleep 20
+          fi
+          active=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kook_bot.yml --limit 20 \
+            --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [ "$active" = "0" ]; then
+            echo "No active bot run; starting one on ${BOT_REF}."
+            gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$BOT_REF" -f chain=true
+          else
+            echo "Bot run already active or queued ($active); nothing to do."
+          fi

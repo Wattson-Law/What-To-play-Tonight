@@ -14,49 +14,24 @@ on:
         required: false
         default: "5"
       chain:
-        description: "Internal: set by the previous run when it hands over (queues instead of cancelling)"
+        description: "Internal: set by the previous run or the watchdog (queues instead of cancelling)"
         required: false
         default: "false"
-  schedule:
-    # Watchdog only. Each bot run starts the next one itself (see the last step), so the
-    # bot no longer depends on GitHub's throttled cron to stay online. Every 30 minutes,
-    # off the busy top of the hour, the watchdog restarts the chain if it ever broke
-    # (crash, timeout, cancelled run).
-    - cron: "23,53 * * * *"
+  # No schedule: each run starts the next one itself (last step), and kook_bot_watchdog.yml
+  # restarts the chain whenever a run ends without doing so (crash, timeout, lost runner).
 
 permissions:
   actions: write
   contents: write
 
 concurrency:
-  # One bot at a time. The watchdog has its own group so it never queues behind the bot.
-  # Pushes and manual runs take over immediately; a hand-over from the previous run
-  # waits in the queue until that run has finished.
-  group: ${{ github.event_name == 'schedule' && 'kook-bot-watchdog' || 'kook-bot-runner' }}
+  # One bot at a time. Pushes and manual runs take over immediately; a hand-over from the
+  # previous run or the watchdog waits in the queue until the running bot has finished.
+  group: kook-bot-runner
   cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.chain != 'true') }}
 
 jobs:
-  watchdog:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Restart the bot if no run is active
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          active=$(gh run list -R "$GITHUB_REPOSITORY" --workflow kook_bot.yml --limit 30 \
-            --json status,event \
-            --jq '[.[] | select(.event != "schedule") | select(.status != "completed")] | length')
-          if [ "$active" = "0" ]; then
-            echo "No active bot run found; starting one."
-            gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
-          else
-            echo "Bot run already active or queued ($active); nothing to do."
-          fi
-
   kook-bot:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -87,6 +62,7 @@ jobs:
           print(f"KOOK_MAX_RUNTIME_SECONDS={secs}")
           PY
       - name: Run KOOK Bot
+        id: bot
         env:
           KOOK_TOKEN: ${{ secrets.KOOK_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -102,11 +78,23 @@ jobs:
           # a 180 s window that closes early once as many people voted as the request named.
           KOOK_VOTE_SECONDS: ${{ vars.KOOK_VOTE_SECONDS }}
           KOOK_VOTE_QUORUM: ${{ vars.KOOK_VOTE_QUORUM }}
-        run: python scripts/run_kook_bot.py
+        run: |
+          echo "BOT_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+          python scripts/run_kook_bot.py
       - name: Hand over to the next run
-        # Only after a clean finish: a bot that fails at startup (e.g. a bad token) must not
-        # loop. The watchdog restarts the chain later in that case.
-        if: success()
+        # After a clean finish, and after a crash once the bot had been up for 10 minutes.
+        # A bot that fails at startup (e.g. a bad token) must not loop, so it hands over
+        # nothing and the watchdog leaves it alone too. A cancelled run (a push or a manual
+        # run took over) never hands over.
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
+          BOT_OUTCOME: ${{ steps.bot.outcome }}
+        run: |
+          up=$(( $(date +%s) - ${BOT_STARTED_AT:-$(date +%s)} ))
+          if [ "$BOT_OUTCOME" != "success" ] && [ "$up" -lt 600 ]; then
+            echo "Bot step ${BOT_OUTCOME} after ${up}s; not handing over (startup failure?)."
+            exit 0
+          fi
+          echo "Bot step ${BOT_OUTCOME} after ${up}s; starting the next run."
+          gh workflow run kook_bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true
