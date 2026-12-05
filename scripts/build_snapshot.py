@@ -66,7 +66,10 @@ def translate_english_descriptions(items: list[tuple[int, str, str]], max_items:
 
     A single 25-item request used to hit the reply token cap and come back as truncated,
     unparseable JSON, so every row stayed untranslated. Batches of 8 stay well inside the
-    cap. Failures are printed (visible in the Actions log), never raised.
+    cap. Zhipu's free model often answers 429 ("该模型当前访问量过大") when busy, so each
+    batch is retried up to 3 times, 20 s, 40 s and 60 s apart. What still fails stays
+    English and is retried by the next build. Failures are printed (visible in the Actions
+    log), never raised.
     """
     if not items:
         return {}
@@ -86,6 +89,8 @@ def translate_english_descriptions(items: list[tuple[int, str, str]], max_items:
             max_tokens=900,
             timeout=45.0,
             temperature=0.2,
+            retries=3,
+            retry_wait=20.0,
         )
         if not isinstance(parsed, dict):
             failures.append(llm.last_error or "reply was not a JSON object")
