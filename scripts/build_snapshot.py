@@ -359,6 +359,13 @@ def main(argv=None):
                 return path.read_text(encoding="utf8")
         return None
 
+    def fullgame_details(fullgame_appid: int) -> dict:
+        """appdetails of a demo's full game (a fixture offline, Steam otherwise); {} if unknown."""
+        raw = fixture(fullgame_appid, "appdetails")
+        if raw:
+            return parse_appdetails(json.loads(raw), fullgame_appid)
+        return {} if root else parse_appdetails(client.appdetails(fullgame_appid), fullgame_appid)
+
     def _enrich_and_persist(appid: int, seed: dict, *, is_radar_slice: bool = False) -> bool:
         nonlocal consecutive_review_failures, appreviews_disabled, community_failures, community_disabled
         if appid in processed_ids or appid in kept_linked_ids:
@@ -416,7 +423,17 @@ def main(argv=None):
         if explicit_single_only:
             return False
 
-        store_raw = fixture(appid, "store") or fixture(appid, "store_page")
+        # Steam leaves short_description empty for many demos (13 of the 51 in the 2026-12-05
+        # snapshot), which left their cards blank. The full game's entry has one, usually in
+        # Chinese already; an English one is translated below like any other.
+        if game.get("type") == "demo" and game.get("fullgame_appid") and not str(game.get("short_desc") or "").strip():
+            full = fullgame_details(int(game["fullgame_appid"]))
+            if str(full.get("short_desc") or "").strip():
+                game["short_desc"] = full["short_desc"]
+            if not game.get("max_players") and full.get("max_players"):
+                game["max_players"] = full["max_players"]
+
+        store_raw =fixture(appid, "store") or fixture(appid, "store_page")
         page = parse_store_page(store_raw or (client.store_page(appid) if not root else ""))
         game["has_ai_disclosure"] = int(page.get("has_ai_disclosure", 0))
         tags = page["tags"]

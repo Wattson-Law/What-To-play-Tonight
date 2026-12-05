@@ -55,6 +55,8 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 
 纯英文简介由 LLM 生成一句中文玩法简介（`short_desc_zh`），每批 8 款，失败原因直接打印在构建日志里。旧版一次塞 25 款，回复超过 token 上限被截断，JSON 解析失败，结果一条都没写进去。
 
+Steam 的 `appdetails` 对不少 Demo 不给简介（2026-12-05 的快照里 51 个 Demo 有 13 个是空的），卡片上就没有介绍。这时构建会改用本体的简介，本体多半已经有中文；Demo 没写支持人数时，也用本体推断出的人数：人数未知的游戏按人数筛选时一律放行，双人游戏也会推给 4 个人，有了人数才能筛对，也能拿到「支持N人」的适配加分。
+
 翻译要在仓库 **Settings → Secrets and variables → Actions** 里配一个 OpenAI 兼容服务：`LLM_API_KEY`、`LLM_BASE_URL`（服务商给的 OpenAI 兼容地址，带不带末尾的 `/chat/completions` 都行）、`LLM_MODEL`。推荐智谱的免费模型 GLM-4.7-Flash：`LLM_BASE_URL` 填 `https://open.bigmodel.cn/api/paas/v4`，`LLM_MODEL` 填 `glm-4.7-flash`，`LLM_API_KEY` 在 [智谱开放平台](https://bigmodel.cn/usercenter/proj-mgmt/apikeys) 创建（选“标准 API”的 key）。如果 Actions 连不上国内站，可以换国际站 `https://api.z.ai/api/paas/v4`，模型不变，key 要在 Z.ai 另建。GLM-4.7 起默认先“思考”再回答，会吃掉机器人解析只有 150 token 的输出额度，所以 `llm.py` 对这两个域名自动带上 `"thinking": {"type": "disabled"}`。免费模型忙的时候会回 HTTP 429（`1305 该模型当前访问量过大`），快照构建对每批最多重试 3 次（间隔 20、40、60 秒），仍没译成的留到下次构建；机器人要几秒内回复，不重试。没配时构建日志会写 `zh summaries: skipped N (no LLM configured ...)`，简介保持英文。译好的中文会跟着快照保留，英文原文不变就不再重译，所以每天只有新上榜的游戏需要调用。以前不配也能用的 GitHub Models 已于 2026-07-30 下线，现在那个地址对所有请求都只回一个 `OK`。
 
 ## 三、消费端 A：MCP 工具
@@ -128,7 +130,7 @@ data/games.sqlite   # 由 CI 生成并提交；本地可缺省
 ```powershell
 python -m pip install -e .
 $env:PYTHONPATH="src"
-python -m unittest discover -s tests -q   # 147 tests
+python -m unittest discover -s tests -q   # 148 tests
 python -m coop_night_picker.server         # MCP
 ```
 
