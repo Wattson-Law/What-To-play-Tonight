@@ -55,6 +55,8 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 
 纯英文简介由 LLM 生成一句中文玩法简介（`short_desc_zh`），每批 8 款，失败原因直接打印在构建日志里。旧版一次塞 25 款，回复超过 token 上限被截断，JSON 解析失败，结果一条都没写进去。
 
+翻译要在仓库 **Settings → Secrets and variables → Actions** 里配一个 OpenAI 兼容服务：`LLM_API_KEY`、`LLM_BASE_URL`（服务商给的 OpenAI 兼容地址，带不带末尾的 `/chat/completions` 都行）、`LLM_MODEL`。没配时构建日志会写 `zh summaries: skipped N (no LLM configured ...)`，简介保持英文。译好的中文会跟着快照保留，英文原文不变就不再重译，所以每天只有新上榜的游戏需要调用。以前不配也能用的 GitHub Models 已于 2026-07-30 下线，现在那个地址对所有请求都只回一个 `OK`。
+
 ## 三、消费端 A：MCP 工具
 
 `python -m coop_night_picker.server`（FastMCP）
@@ -95,7 +97,7 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
   - 只统计频道里开过投票卡的列表；私聊、关掉投票时的列表不计。加 `trigger` 之前的投票算“早期记录”，不计入换一批。
   - 汇总所有群：`python scripts/report_stats.py`（直接读公开的 bot-state 分支，`--json` 输出数字，`--days 0` 看全部）。
 - **可靠性**：回复按 1800 字符分片发送（KOOK 有长度上限，之前 3979 字的整条回复会被拒收且无报错）；跳过 15 分钟以上的旧消息，重启不会补答昨晚的聊天；每片打印 `http=/code=/len=` 便于排查；云端记录写入失败会打印 GitHub API 的具体报错。
-- **密钥**：`KOOK_TOKEN`（Actions Secret，Libsodium SealedBox 加密上传）；可选 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL`，缺省用 `GITHUB_TOKEN` 打 GitHub Models（`openai/gpt-4o-mini`）做兜底语义解析。意图解析和中文简介共用 `llm.py`。
+- **密钥**：`KOOK_TOKEN`（Actions Secret，Libsodium SealedBox 加密上传）；可选 `LLM_API_KEY`/`LLM_BASE_URL`/`LLM_MODEL`（任一 OpenAI 兼容服务），用来兜底解析关键词认不出的说法；没配时机器人只按关键词解析，认不出就追问一轮。意图解析和中文简介共用 `llm.py`。
 
 ## 五、目录
 
@@ -106,7 +108,7 @@ src/coop_night_picker/
   extractor.py     # 解析鉴赏家列表 / 商店页 / 评测 JSON / 社区评测卡片，生成引文与避雷原因
   engine.py        # 唯一的筛选 + 今晚适配度排序 + 档位分组（快照、实时回退、雷达共用）
   render.py        # KOOK 兼容的 Markdown：推荐列表、Demo 雷达、证据卡；群投票卡片 JSON
-  llm.py           # OpenAI 兼容的小客户端（GitHub Models / 自定义服务商）
+  llm.py           # OpenAI 兼容的小客户端（LLM_API_KEY / LLM_BASE_URL 指定的服务商）
   db.py            # SQLite schema 与迁移、upsert、search、snapshot_meta
   server.py        # FastMCP 工具 + 云端快照回退 + 引文挑选
   state_store.py   # bot-state 分支上的群记录：玩过/避雷/想玩/选中 + 投票日志 vote_log
@@ -125,7 +127,7 @@ data/games.sqlite   # 由 CI 生成并提交；本地可缺省
 ```powershell
 python -m pip install -e .
 $env:PYTHONPATH="src"
-python -m unittest discover -s tests -q   # 134 tests
+python -m unittest discover -s tests -q   # 141 tests
 python -m coop_night_picker.server         # MCP
 ```
 

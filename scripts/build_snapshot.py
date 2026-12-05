@@ -71,7 +71,7 @@ def translate_english_descriptions(items: list[tuple[int, str, str]], max_items:
     if not items:
         return {}
     if llm.config() is None:
-        print(f"zh summaries: skipped {len(items)} (no LLM credentials)", flush=True)
+        print(f"zh summaries: skipped {len(items)} ({llm.NOT_CONFIGURED})", flush=True)
         return {}
     todo = items[: max(1, int(max_items))]
     out: dict[int, str] = {}
