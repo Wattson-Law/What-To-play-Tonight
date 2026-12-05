@@ -87,6 +87,35 @@ class ChatJsonTest(unittest.TestCase):
             self.assertIsNone(llm.chat_json("sys", "user"))
         self.assertTrue(llm.last_error.startswith("ConnectError"), llm.last_error)
 
+    def test_inline_thinking_is_dropped_before_parsing(self):
+        reply = '<think>Four players, so {"players": 4}? Check the budget too.</think>\n{"players": 4, "budget": 50}'
+        with answering(lambda request: completion(reply)):
+            self.assertEqual(llm.chat_json("sys", "user"), {"players": 4, "budget": 50})
+
+
+class ThinkingTest(unittest.TestCase):
+    """Zhipu's GLM-4.7+ think by default; that can eat the bot's 150-token budget, so it is turned off."""
+
+    def body_sent_to(self, base_url):
+        seen = []
+
+        def handler(request):
+            seen.append(json.loads(request.content))
+            return completion('{"ok": true}')
+
+        env = dict(CLEAN_ENV, LLM_API_KEY="sk", LLM_BASE_URL=base_url, LLM_MODEL="glm-4.7-flash")
+        with mock.patch.dict(os.environ, env), answering(handler):
+            self.assertEqual(llm.chat_json("sys", "user"), {"ok": True})
+        return seen[0]
+
+    def test_zhipu_hosts_get_thinking_disabled(self):
+        for base in ("https://open.bigmodel.cn/api/paas/v4", "https://api.z.ai/api/paas/v4/chat/completions"):
+            self.assertEqual(self.body_sent_to(base)["thinking"], {"type": "disabled"}, base)
+
+    def test_other_hosts_get_no_extra_fields(self):
+        for base in ("https://api.cloudflare.com/client/v4/accounts/abc/ai/v1", "https://llm.example/v1", "https://notbigmodel.cn/v1"):
+            self.assertNotIn("thinking", self.body_sent_to(base), base)
+
 
 class BotFallbackTest(unittest.TestCase):
     def test_the_bot_stays_quiet_without_an_llm_and_logs_real_failures(self):
