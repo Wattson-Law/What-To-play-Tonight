@@ -6,6 +6,11 @@ anything that does not serve ``gpt-4o-mini``. Without a key and a base URL every
 returns None and callers fall back: the bot asks a follow-up question, the snapshot keeps
 English-only descriptions.
 
+The README recommends Zhipu's free ``glm-4.7-flash`` (``https://open.bigmodel.cn/api/paas/v4``).
+GLM-4.7 and later think before answering unless the request turns it off, and thinking can
+use up the bot's 150-token, 10-second budget and leave an empty reply. Neither caller needs
+it, so requests to Zhipu's hosts (bigmodel.cn, z.ai) send ``"thinking": {"type": "disabled"}``.
+
 GitHub Models used to be the zero-config default inside Actions (``GITHUB_TOKEN``). It was
 retired on 2026-07-30 and its host now answers every request with a plain-text "OK", which
 showed up as a JSONDecodeError in the build log, so it is no longer tried.
@@ -19,6 +24,7 @@ import json
 import os
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import httpx
@@ -27,6 +33,9 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_MODEL = "gpt-4o-mini"
 NOT_CONFIGURED = "no LLM configured (set LLM_API_KEY and LLM_BASE_URL)"
+# Hosts whose models think by default and accept {"thinking": {"type": "disabled"}}
+# (docs.bigmodel.cn, 思考模式; Z.ai is Zhipu's international site).
+NO_THINKING_HOSTS = ("bigmodel.cn", "z.ai")
 last_error: str = ""
 
 
@@ -44,8 +53,17 @@ def config() -> dict[str, Any] | None:
     return {"api_key": key, "base_url": base, "model": model or DEFAULT_MODEL}
 
 
+def _extra_body(base_url: str) -> dict[str, Any]:
+    """Provider-specific request fields: turn thinking off where the host supports that."""
+    host = (urlsplit(base_url).hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in NO_THINKING_HOSTS):
+        return {"thinking": {"type": "disabled"}}
+    return {}
+
+
 def _extract_json(content: str) -> Any:
-    text = content.strip()
+    # Some reasoning models inline their thinking as <think>...</think> before the answer.
+    text = re.sub(r"<think>.*?</think>", "", content, flags=re.I | re.S).strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
     try:
         return json.loads(text)
@@ -69,6 +87,7 @@ def chat_json(system: str, user: str, *, max_tokens: int = 400, timeout: float =
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "temperature": temperature,
         "max_tokens": max_tokens,
+        **_extra_body(cfg["base_url"]),
     }
     where = f"{cfg['base_url']} ({cfg['model']})"
     try:
