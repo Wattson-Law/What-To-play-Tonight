@@ -1,4 +1,46 @@
 {
   "version": 2,
-  "scopes": {}
+  "scopes": {
+    "guild:3617695972135850": {
+      "records": [],
+      "deleted": {},
+      "vote_log": [
+        {
+          "id": "3d1b77b3427a",
+          "at": 1796492363.6954176,
+          "opened_at": 1796492334.3462741,
+          "action": "recommend",
+          "trigger": "fresh",
+          "reason": "superseded",
+          "candidates": [
+            4895870,
+            427520,
+            4933490,
+            5368860,
+            5359380,
+            5276540
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "voters": 0,
+          "winner": null,
+          "rank": null,
+          "tie": false,
+          "query": {
+            "budget": "free_or_demo",
+            "mode": "online",
+            "tag": "demo",
+            "players": 4,
+            "horror": "any"
+          }
+        }
+      ]
+    }
+  }
 }
