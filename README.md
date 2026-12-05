@@ -75,7 +75,7 @@ git commit data/games.sqlite [skip ci]       →  main（先 pull --rebase -X th
 
 `.github/workflows/kook_bot.yml` + `scripts/run_kook_bot.py`（WebSocket 网关 + REST 轮询双通道，避免漏消息）
 
-- **在线策略（接力）**：每轮跑 5h17m（`KOOK_MAX_RUNTIME_SECONDS=19000`），结束时最后一步用 `gh workflow run kook_bot.yml -f chain=true` 拉起下一轮；接力的那轮在并发组里排队，等上一轮结束才开始。中途崩溃的那轮（已经在线 10 分钟以上）也会接力；启动 10 分钟内就失败（比如 token 失效）不接力，避免死循环。被 push 或手动运行接管而取消的那轮不接力。旧方案靠每小时 cron 排队，但 GitHub 会延迟甚至丢弃定时触发，实测轮与轮之间出现过 7.7h→21.5h 的空窗。
+- **在线策略（接力）**：push 拉起的那轮跑 5h17m（`KOOK_MAX_RUNTIME_SECONDS=19000`），接力和手动运行按 `runtime_hours` 跑，默认 5 小时（18000 秒），最多 5.28 小时；每轮结束时最后一步用 `gh workflow run kook_bot.yml -f chain=true` 拉起下一轮；接力的那轮在并发组里排队，等上一轮结束才开始。中途崩溃的那轮（已经在线 10 分钟以上）也会接力；启动 10 分钟内就失败（比如 token 失效）不接力，避免死循环。被 push 或手动运行接管而取消的那轮不接力。旧方案靠每小时 cron 排队，但 GitHub 会延迟甚至丢弃定时触发，实测轮与轮之间出现过 7.7h→21.5h 的空窗。
 - **兜底（guard job）**：机器人那个 job 没有正常结束时（Runner 掉线、超时、接力那一步失败），同一个 workflow 里的 `guard` job 会在一台新 Runner 上检查：没有下一轮在跑或排队，就补拉一轮。被接管而取消的那轮、10 分钟内就结束的那轮不补拉。兜底放在同一个 workflow 里，是因为由 GITHUB_TOKEN 拉起的运行（也就是每一次接力）结束时不会触发 `workflow_run`，2026-12-05 在生产里确认过，单独的看门狗 workflow 收不到这些事件。
 - **看门狗**：`.github/workflows/kook_bot_watchdog.yml` 只剩 cron `23,53 * * * *` 和手动触发，作最后一道保险：没有机器人在跑或排队就补拉一轮。这个仓库的定时触发实测要隔 5 到 24 小时才来一次，所以只能兜底。`push` 到 `main` 和手动 Run workflow 会立刻接管。
 - **交接补答**：新一轮启动时，最近 10 分钟（`KOOK_CATCHUP_SECONDS`）内、没有被机器人回复引用过的 @消息会被补答。机器人每条回复都引用原消息，所以靠引用判断“答没答过”。
