@@ -117,7 +117,7 @@ data/games.sqlite   # 由 CI 生成并提交；本地可缺省
 ```powershell
 python -m pip install -e .
 $env:PYTHONPATH="src"
-python -m unittest discover -s tests -q   # 119 tests
+python -m unittest discover -s tests -q   # 126 tests
 python -m coop_night_picker.server         # MCP
 ```
 
