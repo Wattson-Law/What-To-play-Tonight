@@ -39,6 +39,40 @@
             "players": 4,
             "horror": "any"
           }
+        },
+        {
+          "id": "226a8f335627",
+          "at": 1796492543.6972432,
+          "opened_at": 1796492363.6954715,
+          "action": "recommend",
+          "trigger": "fresh",
+          "reason": "timeout",
+          "candidates": [
+            5175310,
+            3241660,
+            945360,
+            905340,
+            5359380,
+            5276540
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "voters": 0,
+          "winner": null,
+          "rank": null,
+          "tie": false,
+          "query": {
+            "budget": "under_50",
+            "mode": "online",
+            "players": 4,
+            "horror": "any"
+          }
         }
       ]
     }
