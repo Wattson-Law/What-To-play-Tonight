@@ -71,6 +71,8 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          # The bot shortens or stretches this so it never stops during Beijing 19:00-24:00
+          # (kook_bot.plan_runtime): at most 5 h 20 min, inside timeout-minutes above.
           KOOK_MAX_RUNTIME_SECONDS: ${{ steps.runtime.outputs.seconds }}
           KOOK_MAX_MESSAGE_AGE_SECONDS: "900"
           # Answer @mentions sent during the hand-over gap between two runs.
