@@ -113,6 +113,41 @@
             "horror": "any",
             "budget": "any"
           }
+        },
+        {
+          "id": "cd29ecb17fdf",
+          "at": 1796560458.8538733,
+          "opened_at": 1796560278.8454652,
+          "action": "recommend",
+          "trigger": "fresh",
+          "reason": "timeout",
+          "candidates": [
+            5175310,
+            386940,
+            945360,
+            4069520,
+            5359380,
+            5276540
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "voters": 0,
+          "winner": null,
+          "rank": null,
+          "tie": false,
+          "query": {
+            "players": 4,
+            "mode": "online",
+            "tag": "欢乐",
+            "horror": "any",
+            "budget": "any"
+          }
         }
       ]
     }
