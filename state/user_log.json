@@ -75,6 +75,46 @@
           }
         }
       ]
+    },
+    "guild:5117744987885346": {
+      "records": [],
+      "deleted": {},
+      "vote_log": [
+        {
+          "id": "00e372b966e2",
+          "at": 1796559133.399439,
+          "opened_at": 1796558953.3937771,
+          "action": "recommend",
+          "trigger": "fresh",
+          "reason": "timeout",
+          "candidates": [
+            5175310,
+            3241660,
+            945360,
+            4069520,
+            5359380,
+            5318800
+          ],
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "voters": 0,
+          "winner": null,
+          "rank": null,
+          "tie": false,
+          "query": {
+            "players": 6,
+            "mode": "online",
+            "horror": "any",
+            "budget": "any"
+          }
+        }
+      ]
     }
   }
 }
