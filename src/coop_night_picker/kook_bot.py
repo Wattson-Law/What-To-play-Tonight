@@ -27,6 +27,16 @@ VOTE_MIN_CANDIDATES = 2
 VOTE_MAX_CANDIDATES = 10  # a reply lists at most 6; a card allows 50 modules
 VOTE_HANDOVER_MARGIN = 15.0  # no vote opens unless it can close this long before the run hands over
 
+# Each run stops after KOOK_MAX_RUNTIME_SECONDS and hands over to the next (kook_bot.yml). A
+# hand-over restarts the bot: it forgets the lists it showed and drops open votes. So no run
+# stops during the evening peak, Beijing 19:00-24:00 (11:00-16:00 UTC): one that would stops
+# just before it instead, or, if it started late enough, runs on until just after it. Every
+# start time has one of the two, because MAX - MIN covers the window (5 h 10 min).
+PEAK_STOP_BEFORE_UTC = 10 * 3600 + 55 * 60  # 18:55 Beijing
+PEAK_STOP_AFTER_UTC = 16 * 3600 + 5 * 60  # 00:05 Beijing
+RUNTIME_MAX_SECONDS = 19200.0  # 5 h 20 min, inside the job's 340-minute timeout
+RUNTIME_MIN_SECONDS = 600.0
+
 _HORROR_NEG_RE = re.compile(r"(?:不|别|勿|不要|不想|怕|拒绝|非)[^，。,！!？?\n]{0,4}(?:恐怖|吓人|惊悚)")
 _PAID_NOT_FREE_RE = re.compile(r"(?:不要免费|不玩免费|别免费|非免费|付费|买断|花钱)")
 _PRICE_CAP_RE = re.compile(r"(\d{1,4})\s*(?:元|块|rmb)?\s*(?:以内|以下|内|左右)")
@@ -1915,11 +1925,41 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
             await votes.shutdown()
 
 
+def plan_runtime(requested: float, now: float | None = None) -> float:
+    """How long this run lasts: ``requested`` seconds, unless that would stop it during the evening peak.
+
+    Then it runs on until 00:05 Beijing if that takes at most RUNTIME_MAX_SECONDS (so a run
+    that starts during the peak with a short request also lasts until 00:05), or else stops
+    at 18:55 Beijing if that leaves at least RUNTIME_MIN_SECONDS.
+    """
+    requested = float(requested)
+    if requested <= 0:
+        return requested
+    now = time.time() if now is None else float(now)
+    end = now + requested
+    midnight = math.floor(end / 86400.0) * 86400.0
+    before, after = midnight + PEAK_STOP_BEFORE_UTC, midnight + PEAK_STOP_AFTER_UTC
+    if not before < end < after:
+        return requested
+    if after - now <= RUNTIME_MAX_SECONDS:
+        return after - now
+    if before - now >= RUNTIME_MIN_SECONDS:
+        return before - now
+    return requested
+
+
 def main() -> None:
     token = os.getenv("KOOK_TOKEN", "").strip()
     if not token:
         raise RuntimeError("Missing KOOK_TOKEN environment variable.")
-    max_seconds = int(os.getenv("KOOK_MAX_RUNTIME_SECONDS", "19800"))
+    requested = int(os.getenv("KOOK_MAX_RUNTIME_SECONDS", "19800"))
+    now = time.time()
+    max_seconds = plan_runtime(requested, now)
+    stop_at = time.strftime("%H:%M UTC", time.gmtime(now + max_seconds))
+    if max_seconds != requested:
+        print(f"Runtime {requested}s would end during the evening peak; running {max_seconds:.0f}s, until {stop_at}", flush=True)
+    else:
+        print(f"Runtime {requested}s, until {stop_at}", flush=True)
     asyncio.run(run_kook_ws(token, max_runtime_seconds=max_seconds))
 
 
