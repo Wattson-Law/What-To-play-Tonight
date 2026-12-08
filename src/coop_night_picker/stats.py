@@ -71,7 +71,7 @@ def compute(
     since = now - float(days) * 86400.0 if days else None
     records = records or {}
 
-    lists = picks = ties = silent = followed = first_list = 0
+    lists = picks = ties = silent = followed = first_list = declared = 0
     triggers: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
     ranks: Counter[int] = Counter()
@@ -122,6 +122,7 @@ def compute(
                 continue
             winner = int(winner)
             picks += 1
+            declared += reason == "declared"  # the group named it in chat ("就玩第2个")
             nights[(scope, night)] = True
             candidates = [int(c) for c in entry.get("candidates") or [] if str(c).isdigit()]
             rank = entry.get("rank") or (candidates.index(winner) + 1 if winner in candidates else None)
@@ -146,6 +147,7 @@ def compute(
         "triggers": {key: triggers[key] for key in TRIGGER_KEYS},
         "rerolls": rerolls,
         "picks": picks,
+        "declared_picks": declared,
         "pick_rate": _ratio(picks, lists),
         "nights": night_count,
         "nights_with_pick": nights_with_pick,

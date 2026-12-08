@@ -135,7 +135,7 @@ class StatsMarkdownTest(unittest.TestCase):
     def test_the_reply_spells_out_the_numbers(self):
         text = render.stats_markdown(stats.compute({"g": NIGHTS_LOG}, {"g": NIGHTS_RECORDS}, now=AFTER))
         self.assertIn("📊 **本群推荐统计（近 30 天）**", text)
-        self.assertIn("开黑 3 晚，2 晚投出了要玩的游戏（选中率 67%）", text)
+        self.assertIn("开黑 3 晚，2 晚定下了要玩的游戏（选中率 67%）", text)
         self.assertIn("推荐了 6 批：新条件 4 批，换一批 1 次，说不好玩后重推 1 次（平均每晚换 0.67 次）", text)
         self.assertIn("选中 3 次：平均看 1.67 批才定下，第一批就选中 2 次；每批的选中率 50%", text)
         self.assertIn("胜出名次：第1名 2 次 · 第2名 1 次（榜首胜出 67%）", text)
@@ -203,7 +203,7 @@ class StatsSurfacesTest(unittest.TestCase):
             with mock.patch.object(stats.time, "time", return_value=AFTER):
                 reply = session.handle_message("c1", "@What to play 统计", True, "guild:g1")
                 self.assertIn("本群推荐统计", reply)
-                self.assertIn("开黑 3 晚，2 晚投出了要玩的游戏", reply)
+                self.assertIn("开黑 3 晚，2 晚定下了要玩的游戏", reply)
                 self.assertIn("选中率", session.handle_message("c1", "选中率", False, "guild:g1"))
                 self.assertIn("还没有群投票记录", session.handle_message("c2", "推荐统计", False, "guild:other"))
             self.assertIsNone(session.handle_message("c3", "数据", False, "guild:g1"), "short words need an @")
