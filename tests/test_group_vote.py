@@ -424,7 +424,7 @@ class SessionVoteOfferTest(unittest.TestCase):
             server.record_vote_result(vote_entry(at=time.time() + 5), "guild:g1", "Beta Raft")
 
             listing = session.handle_message("c1", "@What to play 已记录", True, "guild:g1")
-            self.assertIn("🎯 群投票选中  **《Beta Raft》**", listing)
+            self.assertIn("🎯 本群选中  **《Beta Raft》**", listing)
             self.assertIn("🚫 不感兴趣  **《Alpha Party》**", listing)
 
             undo = session.handle_message("c1", "@What to play 撤销", True, "guild:g1")
@@ -432,7 +432,7 @@ class SessionVoteOfferTest(unittest.TestCase):
             self.assertIn("撤销 <AppID>", session.handle_message("c1", "@What to play 撤销", True, "guild:g1"))
 
             undo_pick = session.handle_message("c1", "@What to play 撤销 202", True, "guild:g1")
-            self.assertIn("群投票选中记录", undo_pick)
+            self.assertIn("本群选中记录", undo_pick)
             self.assertEqual(server.list_play_log(scope="guild:g1")["records"], [])
 
 

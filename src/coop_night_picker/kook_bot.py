@@ -147,6 +147,24 @@ _LEAD_INDEX_RE = re.compile(
 # "前两个" / "最后一个" / "后两款" (but not 之前、以前、然后、之后).
 _FRONT_N_RE = re.compile(rf"(?<![之以提])前\s*({_INDEX_TOKEN})\s*[个款]")
 _BACK_N_RE = re.compile(rf"(?:最后|(?<![然之以最])后)\s*({_INDEX_TOKEN})\s*[个款]")
+# "就玩第2个" / "那就第一个吧" / "定了，第3个" / "选2" / "决定玩鸭子那个": the group settled on a game from
+# its last list, which the bot records as the group's pick (the same record a vote win makes). These
+# used to fall through to "几个人玩？". A position needs a word of choice next to it ("第2个吧", "选2"); a
+# name needs a decisive one, because "今晚玩生存的" asks for a recommendation instead.
+_PICK_WORD_RE = re.compile(r"(?:就|定|选|玩|吧)")
+# A bare number only after 选/定 ("选2"): "2吧" or "就2吧" may answer "几个人玩？".
+_PICK_BARE_WORD_RE = re.compile(r"(?:定|选)")
+_PICK_DECISIVE_RE = re.compile(r"(?:就玩|就选|就定|就它|就这|那就|定了|定下|决定|敲定|拍板|选定|最终|最后选)")
+# Questions, suggestions, negations and the other follow-ups ("想玩" is the wishlist, "不玩第2个" a dislike).
+_PICK_BLOCK_RE = re.compile(r"(?:想玩|玩过|好玩|不|别|没|什么|啥|吗|呢|嘛|[?？]|怎么|如何|多少|要不|或者|算了|如果|假如)")
+_PICK_LEAD_RE = re.compile(
+    r"^(?:那就|那么|那|好吧|好的|好|行吧|行|ok|okay|最后|最终|今晚|今天|我们|咱们|大家|还是|决定|就定|定了|定下|定|"
+    r"就选|选定|选|就玩|敲定|拍板|就|玩|[，,、:：\s])+",
+    re.I,
+)
+_PICK_TAIL_RE = re.compile(r"(?:吧|了|啦|呗|咯|哈|好了|就行|得了|[，,。.!！~～\s])+$")
+_PICK_POSITION_RE = re.compile(rf"^(?:第\s*({_INDEX_TOKEN})\s*[个号款]?|({_INDEX_TOKEN})\s*(号)?)$")
+_PICK_PRONOUN_RE = re.compile(r"^(?:它|这个|那个|这款|那款|这|那|这把|这局|这游戏)$")
 _LIST_LOG_RE = re.compile(r"^(?:查看|看看)?(?:已记录|我的记录|玩过列表|避雷名单|已排除|排除列表|记录列表)$")
 _UNDO_RE = re.compile(r"^(?:撤销|撤回|恢复|取消排除|取消避雷|取消玩过)(?:\s+(.+))?$")
 # Recommendation-quality stats from the group votes (stats.py). The longer forms also work without an @.
@@ -285,6 +303,37 @@ def _parse_feedback_intent(cleaned: str, recent_recs: list[dict[str, Any]] | Non
     }
 
 
+def _parse_pick_intent(cleaned: str) -> dict[str, Any] | None:
+    """"就玩第2个" -> {"action": "pick", "indices": [2], "name_guess": ""}; None when it is not a pick.
+
+    ``indices`` holds every position named ("就选第2个和第3个" gives two, which the bot turns down);
+    a name ("决定玩鸭子那个") goes to ``name_guess``; "就它了" names nothing and makes the bot ask.
+    """
+    text = (cleaned or "").strip()
+    if not text or _PICK_BLOCK_RE.search(text) or not _PICK_WORD_RE.search(text):
+        return None
+    core = _PICK_TAIL_RE.sub("", _PICK_LEAD_RE.sub("", text)).strip()
+    m_pos = _PICK_POSITION_RE.match(core)
+    if m_pos:
+        if not (m_pos.group(1) or m_pos.group(3) or _PICK_BARE_WORD_RE.search(text)):
+            return None
+        return {"action": "pick", "indices": [_index_value(m_pos.group(1) or m_pos.group(2))], "name_guess": "", "raw_text": text}
+    if not _PICK_DECISIVE_RE.search(text):
+        return None
+    positions = [_index_value(t) for t in re.findall(rf"第\s*({_INDEX_TOKEN})", core)]
+    if positions:
+        return {"action": "pick", "indices": positions, "name_guess": "", "raw_text": text}
+    name = "" if _PICK_PRONOUN_RE.match(core) else _NAME_FILLER_RE.sub(" ", core)
+    name = " ".join(re.sub(r"[《》「」『』\[\]()（）,，。!！?？、:：;；~～]+", " ", name).split()).strip()
+    return {"action": "pick", "indices": [], "name_guess": name, "raw_text": text}
+
+
+def _is_position_pick(text: str, bot_name: str | None = None) -> bool:
+    """"就玩第2个吧" said without an @: a pick when it comes soon after a list (see handle_message)."""
+    pick = _parse_pick_intent(_strip_mentions(text, bot_name=bot_name))
+    return bool(pick and len(pick["indices"]) == 1)
+
+
 def parse_intent_from_text(
     text: str,
     defaults: dict[str, Any] | None = None,
@@ -315,6 +364,14 @@ def parse_intent_from_text(
     fb = _parse_feedback_intent(cleaned, recent_recs=recent_recs)
     if fb is not None and not fb.get("soft"):
         return fb
+
+    pick = _parse_pick_intent(cleaned) if fb is None else None
+    if pick is not None and pick["indices"]:
+        return pick
+    if pick is not None and pick["name_guess"]:
+        # "就玩恐怖的" / "就玩4人的" ask for a recommendation: the "name" is a condition.
+        if parse_intent_from_text(pick["name_guess"])["action"] != "ask":
+            pick = None
 
     params: dict[str, Any] = dict(defaults or {})
 
@@ -407,6 +464,8 @@ def parse_intent_from_text(
 
     if fb is not None:  # "有没有别的" with no new condition: another batch of the same request
         return fb
+    if pick is not None:
+        return pick
     return {"action": "ask", "params": params}
 
 
@@ -700,6 +759,65 @@ class KookBotSession:
             return [recent_recs[0]]
         return []
 
+    def _resolve_pick(self, intent: dict[str, Any], listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The games of the last list a pick names: positions, then names written out or in part, then the LLM."""
+        found: list[dict[str, Any]] = []
+        for i in intent.get("indices") or []:
+            if 1 <= i <= len(listed) and listed[i - 1] not in found:
+                found.append(listed[i - 1])
+        if found or intent.get("indices"):
+            return found
+        raw_low = str(intent.get("raw_text") or "").lower()
+        name_low = str(intent.get("name_guess") or "").strip().lower()
+        if not name_low:
+            return []
+        for rec in listed:
+            r_low = str(rec.get("name") or "").strip().lower()
+            r_base = re.sub(r"\s*demo\s*$", "", r_low).strip()
+            if (len(r_low) >= 2 and r_low in raw_low) or (len(r_base) >= 2 and r_base in raw_low):
+                found.append(rec)
+        if found:
+            return found
+        for rec in listed:
+            r_low = str(rec.get("name") or "").strip().lower()
+            if r_low and (name_low in r_low or r_low in name_low):
+                return [rec]
+        if len(name_low) >= 2:
+            positions = call_llm_for_targets(str(intent.get("raw_text") or ""), [str(r.get("name") or "") for r in listed])
+            return [listed[p - 1] for p in positions or []]
+        return []
+
+    def _handle_pick(self, channel_id: str, scope_key: str, intent: dict[str, Any], listed: list[dict[str, Any]]) -> str:
+        """"就玩第2个": record the game as the group's pick, through the vote layer (see VoteCoordinator.declare)."""
+        if not listed:
+            return (
+                "我这边没有上一批推荐的记录了（机器人交接重启后会忘掉之前的列表），这次就不记成选中了。"
+                "玩完了发 `玩过 游戏名`，以后就不再推它。"
+            )
+        targets = self._resolve_pick(intent, listed)
+        if len(targets) > 1:
+            return "一次只记一款：说 `就玩第2个` 这样的编号就行。"
+        if not targets:
+            name = str(intent.get("name_guess") or "").strip()
+            if name and not intent.get("indices"):
+                return f"上一批里没找到「{name}」，这次就不记成选中了。要记的话说 `就玩第2个` 这样的编号。"
+            return f"定的是哪一款？说 `就玩第2个` 这样的编号就行（上一批共 {len(listed)} 款）。"
+        game = targets[0]
+        appid = int(game["appid"])
+        self.vote_offers[channel_id] = {
+            "declare": {
+                "appid": appid,
+                "name": str(game.get("name") or ""),
+                "scope": scope_key,
+                "candidates": [int(g["appid"]) for g in listed],
+            }
+        }
+        title = server._fmt_title(game.get("name") or f"AppID {appid}")
+        return (
+            f"🎯 定了：今晚玩 **{title}**！已记为本群「选中」，不影响以后的推荐。"
+            f"玩完了发 `玩过 {appid}`，以后就不再推它；记错了发 `撤销 {appid}`。"
+        )
+
     def handle_message(
         self,
         channel_id: str,
@@ -720,7 +838,9 @@ class KookBotSession:
         stripped = (text or "").strip()
         if re.search(r"\((?:met|rol)\)\d+\((?:met|rol)\)", stripped) or _BOT_DISPLAY_MENTION_RE.search(stripped):
             is_mentioned = True
-        is_followup_feedback = bool(recent_recs) and bool(_FOLLOWUP_FEEDBACK_RE.search(stripped))
+        is_followup_feedback = bool(recent_recs) and (
+            bool(_FOLLOWUP_FEEDBACK_RE.search(stripped)) or _is_position_pick(stripped, self.bot_name)
+        )
         if not is_mentioned and not in_pending and not is_followup_feedback and not _UNMENTIONED_CMD_RE.search(stripped):
             return None
         # Cooldown only guards unsolicited spam; while a dialog or follow-up is open the user is answering us.
@@ -768,7 +888,7 @@ class KookBotSession:
             recs = server.list_play_log(scope=scope_key).get("records") or []
             if not recs:
                 return "📋 本群还没有已玩过或不想玩的记录。推荐结果后直接回复 `第2个不好玩，推荐点别的` 或 `玩过 游戏名` 就能自动云端记录！"
-            status_badge = {"played": "✅ 已玩过", "avoided": "🚫 不感兴趣", "wishlist": "⭐ 想玩", "picked": "🎯 群投票选中"}
+            status_badge = {"played": "✅ 已玩过", "avoided": "🚫 不感兴趣", "wishlist": "⭐ 想玩", "picked": "🎯 本群选中"}
             lines = [f"📋 **本群云端记录（共 {len(recs)} 款）**"]
             for r in recs[:15]:
                 name = server._fmt_title(r["name"]) if r.get("name") else f"AppID {r['appid']}"
@@ -802,7 +922,7 @@ class KookBotSession:
                 # A bare 撤销 undoes the group's own latest feedback; vote picks are only undone by name/AppID.
                 target_rec = next((r for r in recs if r.get("status") != "picked"), None)
                 if target_rec is None:
-                    return "最近没有玩过/避雷/想玩记录可撤销；群投票选中的游戏请发 `撤销 <AppID>`。"
+                    return "最近没有玩过/避雷/想玩记录可撤销；本群选中的游戏请发 `撤销 <AppID>`。"
             else:
                 m_id = re.search(r"\d{3,10}", target_text)
                 if m_id:
@@ -819,8 +939,12 @@ class KookBotSession:
             res_undo = server.unlog_play(int(target_rec["appid"]), scope=scope_key)
             name = server._fmt_title(res_undo["name"]) if res_undo.get("name") else f"AppID `{target_rec['appid']}`"
             if target_rec.get("status") == "picked":
-                return f"↩️ 已撤销 **{name}**（`{target_rec['appid']}`）的群投票选中记录。"
+                return f"↩️ 已撤销 **{name}**（`{target_rec['appid']}`）的本群选中记录。"
             return f"↩️ 已撤销 **{name}**（`{target_rec['appid']}`）的记录，后续可重新推荐。"
+
+        if intent["action"] == "pick":
+            self.last_reply_at[channel_id] = now
+            return self._handle_pick(channel_id, scope_key, intent, listed)
 
         if intent["action"] == "reroll":
             self.last_reply_at[channel_id] = now
@@ -1127,7 +1251,7 @@ def parse_button_click(d: dict[str, Any]) -> dict[str, Any] | None:
 
 @dataclass
 class VoteResult:
-    reason: str  # quorum | timeout | superseded
+    reason: str  # quorum | timeout | superseded | declared (the group named the game in chat)
     counts: list[int]
     voters: int
     winner_index: int | None
@@ -1175,14 +1299,27 @@ class VoteRound:
     def quorum_reached(self) -> bool:
         return self.quorum > 0 and len(self.ballots) >= self.quorum
 
-    def finish(self, reason: str, now: float) -> VoteResult | None:
+    def finish(self, reason: str, now: float, winner_appid: int | None = None) -> VoteResult | None:
+        """Close the vote. ``winner_appid`` (a game the group named in chat) wins whatever the count."""
         if self.closed:
             return None
         counts, winner, tie = tally_votes([g["appid"] for g in self.candidates], self.ballots)
         if reason == "superseded":  # the group asked for another batch, so this list has no winner
             winner, tie = None, False
+        if winner_appid is not None and self.game(winner_appid) is not None:
+            winner, tie = [g["appid"] for g in self.candidates].index(int(winner_appid)), False
         self.result = VoteResult(reason, counts, len(self.ballots), winner, tie, now)
         return self.result
+
+    def declare(self, appid: int, now: float) -> bool:
+        """The group named ``appid`` in chat after this vote closed: it becomes the winner. False if it already was."""
+        if self.result is None or self.game(appid) is None:
+            return False
+        index = [g["appid"] for g in self.candidates].index(int(appid))
+        if self.result.winner_index == index:
+            return False
+        self.result = VoteResult("declared", list(self.result.counts), self.result.voters, index, False, now)
+        return True
 
     def winner(self) -> dict[str, Any] | None:
         if self.result is None or self.result.winner_index is None:
@@ -1262,10 +1399,10 @@ class VoteBook:
         if self.by_channel.get(rnd.channel_id) == rnd.vote_id:
             self.by_channel.pop(rnd.channel_id, None)
 
-    def finish(self, vote_id: str, reason: str, now: float) -> VoteRound | None:
+    def finish(self, vote_id: str, reason: str, now: float, winner_appid: int | None = None) -> VoteRound | None:
         """Close an open vote and return it with its result; None when unknown or already closed."""
         rnd = self.rounds.get(vote_id)
-        if rnd is None or rnd.finish(reason, now) is None:
+        if rnd is None or rnd.finish(reason, now, winner_appid) is None:
             return None
         self._forget(rnd)
         return rnd
@@ -1384,6 +1521,8 @@ class VoteCoordinator:
         self.runtime_deadline = runtime_deadline
         self.clock = clock
         self.book = VoteBook()
+        # Each channel's last vote card, open or closed, so "就玩第2个" can settle it (declare).
+        self.last_round: dict[str, VoteRound] = {}
         self._timers: dict[str, asyncio.Task] = {}
         self._tasks: set[asyncio.Task] = set()
 
@@ -1431,6 +1570,7 @@ class VoteCoordinator:
             print(f"Vote card not sent channel={channel_id}; the plain-text list stands on its own", flush=True)
             return None
         rnd.msg_id = msg_id
+        self.last_round[channel_id] = rnd
         if not rnd.closed:
             self._timers[rnd.vote_id] = asyncio.create_task(self._close_when_due(rnd.vote_id))
         print(f"Vote {rnd.vote_id} open channel={channel_id} games={len(rnd.candidates)} quorum={quorum} msg_id={msg_id}", flush=True)
@@ -1471,6 +1611,30 @@ class VoteCoordinator:
             await self._finalize(rnd)
         return rnd
 
+    async def declare(self, channel_id: str, decl: dict[str, Any]) -> str:
+        """The group said which game of its last list it settled on ("就玩第2个"); record it as the pick.
+
+        The list's vote card, if it has one, ends with that game as the winner: an open vote
+        closes, a closed one has its result and its vote_log entry replaced (same vote id).
+        Without a card (DMs, votes off, a list too close to a hand-over) the game is only
+        recorded as picked. Returns closed | redeclared | same | recorded.
+        """
+        appid = int(decl["appid"])
+        listed = [int(a) for a in decl.get("candidates") or []]
+        rnd = self.last_round.get(channel_id)
+        if rnd is not None and [g["appid"] for g in rnd.candidates] == listed and rnd.game(appid) is not None:
+            if not rnd.closed:
+                if self._finish(rnd.vote_id, "declared", winner_appid=appid) is not None:
+                    await self._finalize(rnd, announce=False)
+                    return "closed"
+            elif rnd.declare(appid, self.clock()):
+                await self._finalize(rnd, announce=False)
+                return "redeclared"
+            if (rnd.winner() or {}).get("appid") == appid:
+                return "same"
+        await asyncio.to_thread(server.record_pick, appid, str(decl.get("scope") or ""), str(decl.get("name") or ""))
+        return "recorded"
+
     async def shutdown(self, grace: float = 5.0) -> None:
         """Stop the timers and let close-outs already under way finish. Open votes are dropped."""
         timers = list(self._timers.values())
@@ -1487,8 +1651,8 @@ class VoteCoordinator:
         if self.book.rounds:
             print(f"Dropping {len(self.book.rounds)} open vote(s): votes do not survive a hand-over", flush=True)
 
-    def _finish(self, vote_id: str, reason: str) -> VoteRound | None:
-        rnd = self.book.finish(vote_id, reason, self.clock())
+    def _finish(self, vote_id: str, reason: str, winner_appid: int | None = None) -> VoteRound | None:
+        rnd = self.book.finish(vote_id, reason, self.clock(), winner_appid)
         timer = self._timers.pop(vote_id, None)
         if timer is not None and timer is not asyncio.current_task():
             timer.cancel()
@@ -1510,7 +1674,8 @@ class VoteCoordinator:
         await asyncio.sleep(max(0.0, rnd.closes_at - self.clock()))
         await self.close(vote_id, "timeout")
 
-    async def _finalize(self, rnd: VoteRound) -> None:
+    async def _finalize(self, rnd: VoteRound, *, announce: bool = True) -> None:
+        """Update the card, announce a winner (unless the bot's reply already did) and record the vote."""
         result = rnd.result
         if result is None:
             return
@@ -1530,7 +1695,7 @@ class VoteCoordinator:
                 {"msg_id": rnd.msg_id, "content": json.dumps(card, ensure_ascii=False)},
                 label=f"vote {rnd.vote_id} close",
             )
-        if winner is not None and result.winner_index is not None:
+        if announce and winner is not None and result.winner_index is not None:
             payload = {
                 "type": 9,
                 "target_id": rnd.channel_id,
@@ -1719,9 +1884,15 @@ async def run_kook_ws(token: str, max_runtime_seconds: float = 19800) -> None:
                         if send_attempt == 0:
                             await asyncio.sleep(min(2.0, RETRY_BASE_DELAY))
                 delivered = delivered and chunk_ok
+            if vote_offer and vote_offer.get("declare"):
+                try:
+                    outcome = await votes.declare(channel_id, vote_offer["declare"])
+                    print(f"Pick declared channel={channel_id} appid={vote_offer['declare']['appid']} outcome={outcome}", flush=True)
+                except Exception as exc:
+                    print(f"Pick record error channel={channel_id}: {type(exc).__name__}: {exc}", flush=True)
             # Group vote: channels only, and only under a list that actually reached the channel.
             # If the card cannot be sent, the plain-text list above is the whole reply, as before.
-            if vote_offer and delivered and not is_dm:
+            elif vote_offer and delivered and not is_dm:
                 try:
                     await votes.start(channel_id, vote_offer)
                 except Exception as exc:

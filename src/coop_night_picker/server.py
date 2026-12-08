@@ -714,6 +714,21 @@ def record_vote_result(entry: dict, scope: str = "default", winner_name: str = "
     return {"scope": scope_key, **outcome}
 
 
+def record_pick(appid: int, scope: str = "default", name: str = "") -> dict:
+    """Store a game a KOOK group said it settled on when no vote card covers it (bot only, not an MCP tool).
+
+    See ``state_store.apply_pick``; picks with a card go through ``record_vote_result``.
+    """
+    scope_key = scope or "default"
+    aid = int(appid)
+    with _LOG_LOCK:
+        log = _load_log()
+        outcome = state_store.apply_pick(log, scope_key, aid, name=str(name or "").strip() or _lookup_game_name(aid))
+        if outcome.get("picked") is not None:
+            _save_log(log)
+    return {"scope": scope_key, **outcome}
+
+
 def recommendation_stats(scope: str = "default", days: int = 30) -> dict:
     """推荐质量统计（来自 KOOK 群投票记录）：选中率、换一批次数、看几批才选中、胜出名次分布。
 

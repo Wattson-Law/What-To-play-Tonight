@@ -379,7 +379,7 @@ def vote_card(vote_id: str, candidates: list[dict], *, closes_at: float, quorum:
     deadline = datetime.datetime.fromtimestamp(closes_at, _BEIJING).strftime("%H:%M")
     modules = [
         _header("🗳️ 今晚玩哪个？点按钮投票"),
-        _context(f"每人一票，点别的可以改票 · {deadline} 截止，{quorum} 人投完提前开奖"),
+        _context(f"每人一票，点别的可以改票 · {deadline} 截止，{quorum} 人投完提前开奖 · 商量好了也可以 @我 说「就玩第2个」"),
         {"type": "divider"},
     ]
     for i, game in enumerate(candidates, 1):
@@ -414,6 +414,8 @@ def vote_closed_card(
         title = "🗳️ 换了一批，这轮投票作废"
     elif winner_index is None:
         title = "🗳️ 投票结束 · 没人投票"
+    elif reason == "declared":
+        title = f"🗳️ 定了 · {_vote_game_title(candidates[winner_index])}"
     else:
         title = f"🗳️ 投票结束 · {_vote_game_title(candidates[winner_index])} 胜出"
     modules = [_header(title), {"type": "divider"}]
@@ -424,8 +426,10 @@ def vote_closed_card(
         )
     note = f"共 {voters} 人投票"
     if winner_index is not None:
-        note += "，平票按推荐顺序取靠前的" if tie else ""
+        note += " · 群里直接定的" if reason == "declared" else ("，平票按推荐顺序取靠前的" if tie else "")
         note += " · 已记为本群「选中」"
+    elif reason != "superseded":
+        note += " · 定了的话 @我 说「就玩第N个」，我记下来"
     modules.append(_context(note))
     theme = "success" if winner_index is not None else "secondary"
     return [{"type": "card", "theme": theme, "size": "lg", "modules": modules}]
@@ -462,7 +466,7 @@ def stats_markdown(stats: dict, *, title: str = "本群推荐统计") -> str:
     triggers = stats.get("triggers") or {}
     lines = [
         head,
-        f"• 开黑 {stats['nights']} 晚，{stats['nights_with_pick']} 晚投出了要玩的游戏（选中率 {_pct(stats.get('night_pick_rate'))}）",
+        f"• 开黑 {stats['nights']} 晚，{stats['nights_with_pick']} 晚定下了要玩的游戏（选中率 {_pct(stats.get('night_pick_rate'))}）",
         (
             f"• 推荐了 {stats['lists']} 批：新条件 {triggers.get('fresh', 0)} 批，换一批 {triggers.get('reroll', 0)} 次，"
             f"说不好玩后重推 {triggers.get('feedback', 0)} 次（平均每晚换 {_num_text(stats.get('rerolls_per_night'))} 次）"
@@ -472,8 +476,10 @@ def stats_markdown(stats: dict, *, title: str = "本群推荐统计") -> str:
         lines.append(f"  另有 {triggers['unknown']} 批是早期记录，没区分是不是换一批")
     picks = stats.get("picks") or 0
     if picks:
+        declared = stats.get("declared_picks") or 0
         lines.append(
-            f"• 选中 {picks} 次：平均看 {_num_text(stats.get('lists_per_pick'))} 批才定下，"
+            f"• 选中 {picks} 次{f'（{declared} 次是群里直接说定的）' if declared else ''}："
+            f"平均看 {_num_text(stats.get('lists_per_pick'))} 批才定下，"
             f"第一批就选中 {stats.get('first_list_picks', 0)} 次；每批的选中率 {_pct(stats.get('pick_rate'))}"
         )
         ranks = stats.get("rank_counts") or {}

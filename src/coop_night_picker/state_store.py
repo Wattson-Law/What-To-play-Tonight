@@ -1,7 +1,8 @@
 """Zero-config cloud persistence for each group's play log via a dedicated GitHub branch.
 
 Every scope (a KOOK server, a channel or a DM) keeps one record per game: played,
-avoided, wishlist, or picked (the game won a KOOK group vote). Next to the records
+avoided, wishlist, or picked (the group's choice: it won a KOOK group vote, or the group
+said "就玩第2个"). Next to the records
 sits a capped ``vote_log`` with one entry per group vote, picked or not, which is
 the raw data for judging recommendation quality later (pick rate, which rank won).
 """
@@ -244,26 +245,49 @@ def apply_vote_result(
     winner = cleaned["winner"]
     if winner is None:
         return {"logged": True, "picked": None}
-    records = [r for r in bucket.get("records") or [] if isinstance(r, dict)]
-    current = next((r for r in records if _as_int(r.get("appid")) == winner), None)
-    if current is not None and current.get("status") in EXCLUDING_STATUSES:
-        return {"logged": True, "picked": None, "kept_status": current.get("status")}
-    name = str(winner_name or "").strip() or str((current or {}).get("name") or "").strip()
-    picked = {
-        "appid": winner,
-        "status": "picked",
-        "name": name,
-        "note": "群投票选中",
-        "updated_at": cleaned["at"],
+    extra = {
         "rank": cleaned["rank"],
         "votes": cleaned["counts"][cleaned["rank"] - 1],
         "voters": cleaned["voters"],
         "candidates": len(cleaned["candidates"]),
         "vote_id": cleaned["id"],
     }
-    bucket["records"] = [r for r in records if _as_int(r.get("appid")) != winner] + [picked]
-    bucket.setdefault("deleted", {}).pop(str(winner), None)
-    return {"logged": True, "picked": winner}
+    note = "群里说定的" if cleaned["reason"] == "declared" else "群投票选中"
+    return {"logged": True, **_mark_picked(bucket, winner, name=winner_name, at=cleaned["at"], note=note, extra=extra)}
+
+
+def apply_pick(state: dict[str, Any], scope: str, appid: Any, *, name: str = "", at: float | None = None) -> dict[str, Any]:
+    """Record a game the group said it settled on ("就玩第2个") when no vote card covers its list.
+
+    Same record as a vote win, without a vote_log entry: stats only count lists that had a card.
+    """
+    aid = _as_int(appid)
+    if not aid:
+        return {"picked": None}
+    bucket = state.setdefault("scopes", {}).setdefault(scope or "default", {"records": [], "deleted": {}, "vote_log": []})
+    return _mark_picked(bucket, aid, name=name, at=time.time() if at is None else float(at), note="群里说定的")
+
+
+def _mark_picked(
+    bucket: dict[str, Any], appid: int, *, name: str, at: float, note: str, extra: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Make ``appid`` the scope's ``picked`` record: it replaces a wishlist or an older pick, never a
+    played/avoided record (those carry an exclusion the group asked for)."""
+    records = [r for r in bucket.get("records") or [] if isinstance(r, dict)]
+    current = next((r for r in records if _as_int(r.get("appid")) == appid), None)
+    if current is not None and current.get("status") in EXCLUDING_STATUSES:
+        return {"picked": None, "kept_status": current.get("status")}
+    picked = {
+        "appid": appid,
+        "status": "picked",
+        "name": str(name or "").strip() or str((current or {}).get("name") or "").strip(),
+        "note": note,
+        "updated_at": at,
+        **(extra or {}),
+    }
+    bucket["records"] = [r for r in records if _as_int(r.get("appid")) != appid] + [picked]
+    bucket.setdefault("deleted", {}).pop(str(appid), None)
+    return {"picked": appid}
 
 
 class GitHubStateStore:
